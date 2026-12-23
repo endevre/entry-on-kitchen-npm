@@ -99,6 +99,76 @@ export function applyDelta(original: string, delta: DeltaOperation[]): string {
 }
 
 /**
+ * Splits streamed text into complete JSON objects and JSON strings, keeping
+ * state between calls so the result does not depend on where chunks are split.
+ *
+ * Handles SSE "data:" lines and raw concatenated JSON. "data:" is a field name
+ * only between events; inside a JSON value it is ordinary content. Comments and
+ * other SSE fields are skipped.
+ */
+function createStreamValueSplitter(): (text: string) => string[] {
+  let value = ""; // the JSON value being read
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let lineStart: string | null = null; // start of the current line inside a value
+  let pending = ""; // text seen between values
+  let skipLine = false;
+
+  return (text) => {
+    const values: string[] = [];
+    for (const char of text) {
+      const newline = char === "\n" || char === "\r";
+      if (value) {
+        value += char;
+        if (inString) {
+          // A JSON string cannot hold a raw newline: the value is broken.
+          if (newline) value = "";
+          else if (escaped) escaped = false;
+          else if (char === "\\") escaped = true;
+          else if (char === '"') inString = false;
+        } else if (newline) {
+          lineStart = "";
+          continue;
+        } else {
+          if (char === '"') inString = true;
+          else if (char === "{") depth++;
+          else if (char === "}") depth--;
+          if (lineStart !== null) {
+            lineStart += char;
+            // A new "data:" line means the unfinished value will never close.
+            if (lineStart === "data:") value = "";
+            else if (!"data:".startsWith(lineStart)) lineStart = null;
+          }
+        }
+        if (value && !inString && depth === 0) {
+          values.push(value);
+          value = "";
+        }
+      } else if (skipLine) {
+        skipLine = !newline;
+      } else if (newline) {
+        pending = "";
+      } else if (char === "{" || (char === '"' && !pending)) {
+        value = char;
+        depth = char === "{" ? 1 : 0;
+        inString = char === '"';
+        escaped = false;
+        lineStart = null;
+        pending = "";
+      } else if (pending || char.trim()) {
+        pending += char;
+        if (char === ":" && /^[A-Za-z_-]*:$/.test(pending)) {
+          skipLine = pending !== "data:";
+          pending = "";
+        }
+      }
+    }
+    return values;
+  };
+}
+
+/**
  * KitchenClient - Entry on Kitchen API Client
  *
  * Provides a simple interface for executing recipes on the Entry on Kitchen API.
@@ -1076,119 +1146,23 @@ export class KitchenClient {
     }
 
     const decoder = new TextDecoder();
-    let buffer = "";
-
-    const extractCompleteJsonObjects = (input: string): string[] => {
-      const objects: string[] = [];
-      let depth = 0;
-      let inString = false;
-      let escapeNext = false;
-      let startIdx = -1;
-
-      for (let i = 0; i < input.length; i++) {
-        const char = input[i];
-        if (escapeNext) {
-          escapeNext = false;
-          continue;
-        }
-        if (char === "\\") {
-          escapeNext = true;
-          continue;
-        }
-        if (char === '"') {
-          inString = !inString;
-          continue;
-        }
-        if (!inString) {
-          if (char === "{") {
-            if (depth === 0) startIdx = i;
-            depth++;
-          } else if (char === "}") {
-            depth--;
-            if (depth === 0 && startIdx !== -1) {
-              objects.push(input.substring(startIdx, i + 1));
-              startIdx = -1;
-            }
-          }
-        }
-      }
-      return objects;
-    };
-
-    const parseAndYield = async function* (
-      self: KitchenClient,
-      value: string,
-      extractObjects: boolean,
-    ): AsyncIterable<StreamEvent> {
-      const parsed = self.parseStreamEvent(value);
-      if (parsed) {
-        signal?.throwIfAborted();
-        yield parsed;
-        return;
-      }
-      if (!extractObjects) return;
-      for (const objectString of extractCompleteJsonObjects(value)) {
-        const object = self.parseStreamEvent(objectString);
-        if (object) {
-          signal?.throwIfAborted();
-          yield object;
-        }
-      }
-    };
+    const splitValues = createStreamValueSplitter();
 
     try {
       while (true) {
         signal?.throwIfAborted();
         const { done, value } = await reader.read();
         signal?.throwIfAborted();
-        if (value) buffer += decoder.decode(value, { stream: true });
-
-        if (done) {
-          if (buffer.trim()) {
-            for (const line of buffer.split("data:")) {
-              const trimmed = line.trim();
-              if (!trimmed) continue;
+        if (value) {
+          for (const text of splitValues(decoder.decode(value, { stream: true }))) {
+            const event = this.parseStreamEvent(text);
+            if (event) {
               signal?.throwIfAborted();
-              yield* parseAndYield(this, trimmed, true);
+              yield event;
             }
           }
-          break;
         }
-
-        if (buffer.includes("data:")) {
-          const lines = buffer.split("data:");
-          const lastLine = lines[lines.length - 1].trim();
-          const allButLastComplete = !lastLine || lastLine.endsWith("}") || lastLine.endsWith("]");
-          const linesToProcess = allButLastComplete ? lines.length : lines.length - 1;
-          let processedChars = 0;
-
-          for (let i = 0; i < linesToProcess; i++) {
-            const line = lines[i].trim();
-            if (line) {
-              signal?.throwIfAborted();
-              yield* parseAndYield(this, line, true);
-            }
-            processedChars += line.length + 5;
-          }
-
-          if (processedChars > 0 && processedChars < buffer.length) {
-            buffer = buffer.substring(processedChars);
-          } else if (linesToProcess === lines.length) {
-            buffer = "";
-          }
-        } else {
-          const objects = extractCompleteJsonObjects(buffer);
-          let lastEndIdx = 0;
-          for (const objectString of objects) {
-            const object = this.parseStreamEvent(objectString);
-            if (object) {
-              signal?.throwIfAborted();
-              yield object;
-              lastEndIdx += objectString.length;
-            }
-          }
-          buffer = buffer.substring(lastEndIdx);
-        }
+        if (done) break;
       }
     } finally {
       if (signal?.aborted) {
