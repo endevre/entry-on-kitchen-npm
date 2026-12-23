@@ -1101,6 +1101,7 @@ describe("KitchenClient", () => {
       { runId: "r", seq: 4, type: "end", time: 4, data: { result: "metadata: done" }, statusCode: 200 },
     ];
     const json = events.map((event) => JSON.stringify(event));
+    const cuts = ['{"type":"cut",', '{"type":"cut","seq":1', '{"type":"cut","data":', '{"type":"cut","data":{"a":['];
     const shapes: Record<string, string> = {
       "SSE frames": json.map((j) => `data: ${j}\n\n`).join(""),
       "CRLF, no space": json.map((j) => `data:${j}\r\n\r\n`).join(""),
@@ -1114,6 +1115,12 @@ describe("KitchenClient", () => {
         .join(""),
       "after a broken frame": `data: {"type":"cut\n\ndata: {"type":"cut",\n\ndata: [DONE]\n\n`
         + json.map((j) => `data: ${j}\n\n`).join(""),
+      "after events cut off outside a string": cuts
+        .map((cut, i) => `data: ${cut}data: ${json[i]}\n\n`)
+        .join(""),
+      "after events cut off outside a string, no newlines": cuts
+        .map((cut, i) => `data: ${cut}data: ${json[i]}`)
+        .join(""),
     };
 
     const collect = async (chunks: Uint8Array[]) => {

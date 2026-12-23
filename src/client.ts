@@ -102,59 +102,57 @@ export function applyDelta(original: string, delta: DeltaOperation[]): string {
  * Splits streamed text into complete JSON objects and JSON strings, keeping
  * state between calls so the result does not depend on where chunks are split.
  *
- * Handles SSE "data:" lines and raw concatenated JSON. "data:" is a field name
- * only between events; inside a JSON value it is ordinary content. Comments and
- * other SSE fields are skipped.
+ * Handles SSE "data:" lines and raw concatenated JSON. Inside a JSON string,
+ * "data:" is ordinary content. Comments and other SSE fields are skipped.
  */
 function createStreamValueSplitter(): (text: string) => string[] {
-  let value = ""; // the JSON value being read
+  let reading = false; // inside a JSON value
+  let value = ""; // its text from earlier calls
   let depth = 0;
   let inString = false;
   let escaped = false;
-  let lineStart: string | null = null; // start of the current line inside a value
+  let matched = 0; // characters of "data:" seen outside a string
   let pending = ""; // text seen between values
   let skipLine = false;
 
   return (text) => {
     const values: string[] = [];
-    for (const char of text) {
+    let start = 0; // where the current value begins in this text
+    for (let i = 0; i < text.length; i++) {
+      const char = text[i];
       const newline = char === "\n" || char === "\r";
-      if (value) {
-        value += char;
+      if (reading) {
         if (inString) {
           // A JSON string cannot hold a raw newline: the value is broken.
-          if (newline) value = "";
+          if (newline) reading = false;
           else if (escaped) escaped = false;
           else if (char === "\\") escaped = true;
           else if (char === '"') inString = false;
-        } else if (newline) {
-          lineStart = "";
-          continue;
         } else {
           if (char === '"') inString = true;
           else if (char === "{") depth++;
           else if (char === "}") depth--;
-          if (lineStart !== null) {
-            lineStart += char;
-            // A new "data:" line means the unfinished value will never close.
-            if (lineStart === "data:") value = "";
-            else if (!"data:".startsWith(lineStart)) lineStart = null;
-          }
+          // Valid JSON has no bare "data:", so this is the next field and the
+          // unfinished value will never close.
+          matched = char === "data:"[matched] ? matched + 1 : char === "d" ? 1 : 0;
+          if (matched === 5) reading = false;
         }
-        if (value && !inString && depth === 0) {
-          values.push(value);
-          value = "";
+        if (reading && !inString && depth === 0) {
+          values.push(value + text.slice(start, i + 1));
+          reading = false;
         }
+        if (!reading) value = "";
       } else if (skipLine) {
         skipLine = !newline;
       } else if (newline) {
         pending = "";
       } else if (char === "{" || (char === '"' && !pending)) {
-        value = char;
+        reading = true;
+        start = i;
         depth = char === "{" ? 1 : 0;
         inString = char === '"';
         escaped = false;
-        lineStart = null;
+        matched = 0;
         pending = "";
       } else if (pending || char.trim()) {
         pending += char;
@@ -164,6 +162,7 @@ function createStreamValueSplitter(): (text: string) => string[] {
         }
       }
     }
+    if (reading) value += text.slice(start);
     return values;
   };
 }
