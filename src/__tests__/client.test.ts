@@ -1093,6 +1093,83 @@ describe("KitchenClient", () => {
     });
   });
 
+  describe("stream parsing", () => {
+    const events: StreamEvent[] = [
+      { runId: "r", seq: 1, type: "delta", time: 1, data: [["i", 0, "metadata: x"]], statusCode: 200 },
+      { runId: "r", seq: 2, type: "result", time: 2, data: "data:image/png;base64,AAAA", statusCode: 200 },
+      { runId: "r", seq: 3, type: "progress", time: 3, data: { a: {}, b: [1], c: "a } \"b\"\ndata: ] é € 😀" }, statusCode: 200 },
+      { runId: "r", seq: 4, type: "end", time: 4, data: { result: "metadata: done" }, statusCode: 200 },
+    ];
+    const json = events.map((event) => JSON.stringify(event));
+    const cuts = ['{"type":"cut",', '{"type":"cut","seq":1', '{"type":"cut","data":', '{"type":"cut","data":{"a":['];
+    const shapes: Record<string, string> = {
+      "SSE frames": json.map((j) => `data: ${j}\n\n`).join(""),
+      "CRLF, no space": json.map((j) => `data:${j}\r\n\r\n`).join(""),
+      "one newline": json.map((j) => `data: ${j}\n`).join(""),
+      "no newline": json.map((j) => `data: ${j}`).join(""),
+      "no trailing blank line": json.map((j) => `data: ${j}`).join("\n\n"),
+      "raw concatenated JSON": json.join(""),
+      "double-encoded strings": json.map((j) => `data: ${JSON.stringify(j)}\n\n`).join(""),
+      "comments and other fields": json
+        .map((j) => `: ping {"type":"no"}\nevent: message\nid: 1\nretry: 5\ndata: ${j}\n\n`)
+        .join(""),
+      "after a broken frame": `data: {"type":"cut\n\ndata: {"type":"cut",\n\ndata: [DONE]\n\n`
+        + json.map((j) => `data: ${j}\n\n`).join(""),
+      "after events cut off outside a string": cuts
+        .map((cut, i) => `data: ${cut}data: ${json[i]}\n\n`)
+        .join(""),
+      "after events cut off outside a string, no newlines": cuts
+        .map((cut, i) => `data: ${cut}data: ${json[i]}`)
+        .join(""),
+    };
+
+    const collect = async (chunks: Uint8Array[]) => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        body: new ReadableStream({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(chunk);
+            controller.close();
+          },
+        }),
+      });
+      const received: StreamEvent[] = [];
+      for await (const event of client.stream({ recipeId: "recipe", entryId: "entry", body: {} })) {
+        received.push(event);
+      }
+      return received;
+    };
+
+    beforeEach(() => {
+      client = new KitchenClient({ authorization: { kind: "entry_code", code: "test-code" } });
+    });
+
+    it.each(Object.entries(shapes))("delivers every event: %s", async (_name, payload) => {
+      const bytes = new TextEncoder().encode(payload);
+      expect(await collect([bytes])).toEqual(events);
+      expect(await collect(Array.from(bytes, (byte) => Uint8Array.of(byte)))).toEqual(events);
+      for (let split = 1; split < bytes.length; split++) {
+        expect(await collect([bytes.slice(0, split), bytes.slice(split)])).toEqual(events);
+      }
+    });
+
+    it("delivers each event before the stream ends", async () => {
+      let source!: ReadableStreamDefaultController<Uint8Array>;
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        body: new ReadableStream<Uint8Array>({ start(controller) { source = controller; } }),
+      });
+      const iterator = client.stream({ recipeId: "recipe", entryId: "entry", body: {} })[Symbol.asyncIterator]();
+
+      source.enqueue(new TextEncoder().encode(`data: ${json[0]}`));
+      await expect(iterator.next()).resolves.toEqual({ value: events[0], done: false });
+      source.close();
+      await expect(iterator.next()).resolves.toMatchObject({ done: true });
+    });
+  });
+
   describe("authorization", () => {
     const jsonResponse = (data: unknown, status = 200) => ({
       ok: status >= 200 && status < 300,
