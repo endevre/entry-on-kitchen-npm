@@ -834,7 +834,9 @@ export class KitchenClient {
           await untilAborted(signal, () => onToolCall(toolCall));
         }
 
-        const handler = handlers[toolCall.name];
+        const handler = Object.prototype.hasOwnProperty.call(handlers, toolCall.name)
+          ? handlers[toolCall.name]
+          : undefined;
         let toolResult: LLMToolResult;
         if (!handler) {
           toolResult = createToolError({

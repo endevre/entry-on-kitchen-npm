@@ -1727,3 +1727,17 @@ describe("an override with a body that is not an object", () => {
     expect(mockFetch.mock.calls[0][1].body).toBe("[1,2]");
   });
 });
+
+describe("runWithTools and a tool without a handler of its own", () => {
+  it.each(["constructor", "toString"])("reports HANDLER_NOT_FOUND for %s", async (name) => {
+    mockFetch.mockReset();
+    mockFetch
+      .mockResolvedValueOnce(answer(toolRequest(name)))
+      .mockResolvedValueOnce(answer({ status: "finished" }));
+
+    await madeUpClient().runWithTools({ ...params, tools: [], handlers: {} });
+
+    const [result] = JSON.parse(mockFetch.mock.calls[1][1].body).tool_results;
+    expect(result.error.code).toBe("HANDLER_NOT_FOUND");
+  });
+});
