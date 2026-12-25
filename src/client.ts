@@ -83,7 +83,7 @@ function normalizeThinkingOverride(value: ThinkingLevel | undefined): ThinkingLe
  * ```ts
  * const text = "Hello";
  * const ops: DeltaOperation[] = [["i", 5, " World"]];
- * KitchenClient.applyDelta(text, ops); // "Hello World"
+ * applyDelta(text, ops); // "Hello World"
  * ```
  */
 export function applyDelta(original: string, delta: DeltaOperation[]): string {
@@ -1201,6 +1201,8 @@ export class KitchenClient {
    *     console.log("Progress:", event.data);
    *   } else if (event.type === "result") {
    *     console.log("Result:", event.data);
+   *   } else if (event.type === "error" || (event.type === "end" && event.statusCode !== 200)) {
+   *     console.error("Failed:", (event.data as { error?: unknown } | null)?.error || event.data);
    *   } else if (event.type === "end") {
    *     console.log("Complete!");
    *   }
