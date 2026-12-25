@@ -104,8 +104,12 @@ if (result.status === "error" || (result._statusCode && result._statusCode !== 2
 }
 ```
 
-`sync` waits as long as the server takes. To give up sooner, pass a signal
-(`runWithTools` takes one too):
+The runtime's `fetch` has a time limit of its own. On Node it gives up when no
+answer has begun after 5 minutes, so use `stream` for a recipe that may take
+longer: there the 5 minutes apply until the answer begins and then to each
+silence between two pieces, not to the whole run.
+
+To give up sooner, pass a signal (`runWithTools` takes one too):
 
 ```typescript
 try {
@@ -113,10 +117,10 @@ try {
     recipeId: "abc123",
     entryId: "def456",
     body: { message: "Hello!" },
-    signal: AbortSignal.timeout(10 * 60 * 1000),
+    signal: AbortSignal.timeout(2 * 60 * 1000),
   });
 } catch (error) {
-  // A "TimeoutError" after ten minutes
+  // A "TimeoutError" after two minutes
 }
 ```
 
