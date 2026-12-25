@@ -8,7 +8,7 @@ import {
   withToolResults,
   withTools,
 } from "../tools";
-import type { DeltaOperation, StreamEvent } from "../types";
+import type { DeltaOperation, StreamEvent, ToolHandler, ToolHandlerMap } from "../types";
 
 // Mock fetch globally
 const mockFetch = vi.fn();
@@ -1730,16 +1730,40 @@ describe("an override with a body that is not an object", () => {
 });
 
 describe("runWithTools and a tool without a handler of its own", () => {
-  it.each(["constructor", "toString"])("reports HANDLER_NOT_FOUND for %s", async (name) => {
+  const sentResult = async (name: string, handlers: ToolHandlerMap) => {
     mockFetch.mockReset();
     mockFetch
       .mockResolvedValueOnce(answer(toolRequest(name)))
       .mockResolvedValueOnce(answer({ status: "finished" }));
+    await madeUpClient().runWithTools({ ...params, tools: [], handlers });
+    return JSON.parse(mockFetch.mock.calls[1][1].body).tool_results[0];
+  };
 
-    await madeUpClient().runWithTools({ ...params, tools: [], handlers: {} });
+  it.each(["constructor", "toString", "valueOf", "__proto__"])(
+    "reports HANDLER_NOT_FOUND for %s",
+    async (name) => {
+      const result = await sentResult(name, {});
+      expect(result.error.code).toBe("HANDLER_NOT_FOUND");
+    },
+  );
 
-    const [result] = JSON.parse(mockFetch.mock.calls[1][1].body).tool_results;
-    expect(result.error.code).toBe("HANDLER_NOT_FOUND");
+  it("finds a method of a class instance", async () => {
+    class Handlers {
+      [name: string]: ToolHandler;
+    }
+    Handlers.prototype.t = () => "from the class";
+
+    await expect(sentResult("t", new Handlers())).resolves.toMatchObject({
+      status: "success",
+      output: "from the class",
+    });
+  });
+
+  it("runs an own handler named toString", async () => {
+    await expect(sentResult("toString", { toString: () => "own" })).resolves.toMatchObject({
+      status: "success",
+      output: "own",
+    });
   });
 });
 

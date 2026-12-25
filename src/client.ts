@@ -834,9 +834,11 @@ export class KitchenClient {
           await untilAborted(signal, () => onToolCall(toolCall));
         }
 
-        const handler = Object.prototype.hasOwnProperty.call(handlers, toolCall.name)
-          ? handlers[toolCall.name]
-          : undefined;
+        // What every object inherits, such as toString, is nobody's handler.
+        const inherited =
+          !Object.prototype.hasOwnProperty.call(handlers, toolCall.name) &&
+          Object.prototype.hasOwnProperty.call(Object.prototype, toolCall.name);
+        const handler = inherited ? undefined : handlers[toolCall.name];
         let toolResult: LLMToolResult;
         if (!handler) {
           toolResult = createToolError({
