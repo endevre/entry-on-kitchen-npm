@@ -599,3 +599,29 @@ describe("runWithTools with a signal", () => {
     expect(requests).toHaveLength(2);
   });
 });
+
+describe("a redirect", () => {
+  const calls: Record<string, () => Promise<unknown>> = {
+    sync: () => client.sync(params),
+    runWithTools: () => client.runWithTools({ ...params, tools: [], handlers: {} }),
+    stream: () => drain(client.stream(params)),
+    streamResumable: () => drain(client.streamResumable(params)),
+    resumePipelineRunStream: () => drain(client.resumePipelineRunStream("run-1")),
+    getPipelineRun: () => client.getPipelineRun("run-1"),
+    getPipelineRunEvents: () => client.getPipelineRunEvents("run-1"),
+  };
+
+  describe.each([301, 302, 303, 307, 308])("with status %i", (status) => {
+    it.each(Object.keys(calls))("is not followed by %s", async (name) => {
+      reply = (path) => (response) => {
+        if (path === "/elsewhere") return json({ status: "finished" })(response);
+        response.writeHead(status, { Location: "/elsewhere" });
+        response.end();
+      };
+      const error = await calls[name]().then(() => undefined, (thrown) => thrown);
+      expect(`${error?.message} ${error?.cause?.message}`).toMatch(/redirect/i);
+      expect(`${error?.message} ${error?.cause?.message}`).not.toMatch(/made-up-code|elsewhere/);
+      expect(requests).toHaveLength(1);
+    });
+  });
+});

@@ -64,6 +64,9 @@ still holds a character a header cannot carry raises `KitchenAuthorizationError`
 before the request is sent. A second authorization failure is
 returned to the caller without retrying again.
 
+No request that carries a code or token follows a redirect: the call rejects with
+the error of the runtime's `fetch`.
+
 ### Methods
 
 #### `sync(params)`

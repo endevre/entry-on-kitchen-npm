@@ -508,6 +508,7 @@ export class KitchenClient {
         method: "POST",
         headers: await this.getHeaders(customHeaders, forceRefresh, signal),
         body,
+        redirect: "error",
         ...(signal ? { signal } : {}),
       });
 
@@ -587,6 +588,7 @@ export class KitchenClient {
       const response = await fetch(url, {
         method: "GET",
         headers: await this.getHeaders(undefined, forceRefresh, signal),
+        redirect: "error",
         ...(signal ? { signal } : {}),
       });
       const { data } = await this.parseResponse(response);
@@ -922,6 +924,7 @@ export class KitchenClient {
       const response = await fetch(`${this.getBaseUrl()}/resumestream/${runId}?${params.toString()}`, {
         method: "GET",
         headers: await this.getHeaders(undefined, forceRefresh, options.signal),
+        redirect: "error",
         ...(options.signal ? { signal: options.signal } : {}),
       });
 
@@ -1274,6 +1277,7 @@ export class KitchenClient {
         method: "POST",
         headers: await this.getHeaders(requestHeaders, forceRefresh, signal),
         body: stringifiedBody,
+        redirect: "error",
         ...(signal ? { signal } : {}),
       });
 
