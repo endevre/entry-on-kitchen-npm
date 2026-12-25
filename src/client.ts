@@ -1031,7 +1031,7 @@ export class KitchenClient {
   }
 
   private isTerminalStreamEvent(event: StreamEvent): boolean {
-    return event.type === "end" || event.type === "error";
+    return event.type === "end" || event.type === "error" || event.type === "cancel";
   }
 
   private buildTerminalEventFromRunStatus(

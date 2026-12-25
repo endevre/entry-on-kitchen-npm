@@ -158,6 +158,7 @@ Execute a recipe with real-time streaming. Yields events as they arrive.
 - `"info"`: Informational messages
 - `"end"`: Final event of a run, successful or not
 - `"error"`: The run failed
+- `"cancel"`: The run was cancelled
 
 A run failed when the event's `type` is `"error"`, or it is an `"end"` whose
 `statusCode` is not 200. The reason is `data.error`; if `data` is plain text or

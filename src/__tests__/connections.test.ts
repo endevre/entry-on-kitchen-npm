@@ -631,3 +631,12 @@ describe("a redirect", () => {
     });
   });
 });
+
+describe.each(Object.entries(streams))("%s at a cancel event", (_name, start) => {
+  it("ends there", async () => {
+    reply = () => finish(event(1, "cancel"), event(2));
+    const got = await drain(start());
+    expect(got.map((item) => item.type)).toEqual(["cancel"]);
+    expect(requests).toHaveLength(1);
+  });
+});

@@ -94,7 +94,7 @@ export interface ToolCallRequest {
 /**
  * Stream event types
  */
-export type StreamEventType = "start" | "progress" | "result" | "delta" | "info" | "debug" | "mock" | "end" | "error";
+export type StreamEventType = "start" | "progress" | "result" | "delta" | "info" | "debug" | "mock" | "end" | "error" | "cancel";
 
 /**
  * Progress event data
