@@ -87,7 +87,9 @@ function normalizeThinkingOverride(value: ThinkingLevel | undefined): ThinkingLe
  * ```
  */
 export function applyDelta(original: string, delta: DeltaOperation[]): string {
-  let result = original.split("");
+  // The text is built from slices: passing each inserted character to splice as
+  // an argument overflows the stack on a large insert.
+  let result = requireString(original);
   let offset = 0;
 
   for (const operation of delta) {
@@ -99,21 +101,32 @@ export function applyDelta(original: string, delta: DeltaOperation[]): string {
       // operation can be ["d", position] or ["d", position, length]
       const length = operation.length === 3 ? (operation[2] as number) : 1;
 
-      // Delete characters at position
-      result.splice(position, length);
+      // Delete characters at position. slice() reads a position as splice() does
+      // (negative counts from the end); a length that is no number deletes none.
+      const head = result.slice(0, position);
+      const removed = Math.max(Math.trunc(length) || 0, 0);
+      result = head + result.slice(head.length + removed);
       offset -= length;
     } else if (opType === "i") {
       // Insert operation
       const position = operation[1] + offset;
-      const text = operation[2] as string;
+      const text = requireString(operation[2]);
 
       // Insert text at position
-      result.splice(position, 0, ...text.split(""));
+      result = result.slice(0, position) + text + result.slice(position);
       offset += text.length;
     }
   }
 
-  return result.join("");
+  return result;
+}
+
+// Slices and "+" would accept other values, or turn them into text.
+function requireString(value: unknown): string {
+  if (typeof value !== "string" && !(value instanceof String)) {
+    throw new TypeError("applyDelta: text must be a string");
+  }
+  return String(value);
 }
 
 /**
