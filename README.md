@@ -83,6 +83,9 @@ Execute a recipe synchronously and wait for the complete result.
 - `apiKeyOverride` (object, optional): Override API keys for external services
 - `signal` (`AbortSignal`, optional): Stop waiting; the call rejects with the signal's reason
 
+With any of the four overrides, a `body` that is a list, a text or a number
+throws before anything is sent.
+
 **Returns:** `Promise<KitchenResponse>`
 
 An answer that is empty or not JSON, such as a gateway's error page, gives

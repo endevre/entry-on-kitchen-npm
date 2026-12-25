@@ -1692,3 +1692,38 @@ describe("runWithTools in the last round it is allowed", () => {
     }
   });
 });
+
+describe("an override with a body that is not an object", () => {
+  const overrides = {
+    useKitchenBilling: { useKitchenBilling: true },
+    llmOverride: { llmOverride: "made-up-model" },
+    thinkingOverride: { thinkingOverride: "low" as const },
+    apiKeyOverride: { apiKeyOverride: { service: { key: "made-up-key" } } },
+  };
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async () => answer({ status: "finished" }));
+  });
+
+  describe.each(Object.entries(overrides))("%s", (_name, override) => {
+    it.each([[[1, 2]], ['"text"'], ["[1]"], [7], [true]])("refuses %j", async (body) => {
+      const given = { ...params, ...override, body };
+      await expect(madeUpClient().sync(given)).rejects.toThrow("The body must be an object");
+      await expect(madeUpClient().stream(given)[Symbol.asyncIterator]().next()).rejects.toThrow(
+        "The body must be an object",
+      );
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it.each([[null], ["null"], [undefined]])("goes on with %j", async (body) => {
+      await madeUpClient().sync({ ...params, ...override, body });
+      expect(Object.keys(JSON.parse(mockFetch.mock.calls[0][1].body))).toHaveLength(1);
+    });
+  });
+
+  it("is sent as it is without an override", async () => {
+    await madeUpClient().sync({ ...params, body: [1, 2], apiKeyOverride: {} });
+    expect(mockFetch.mock.calls[0][1].body).toBe("[1,2]");
+  });
+});

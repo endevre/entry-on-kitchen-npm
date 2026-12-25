@@ -445,6 +445,17 @@ export class KitchenClient {
     thinkingOverride?: ThinkingLevel,
   ): string {
     let bodyObj = typeof body === "string" ? JSON.parse(body) : body;
+    const normalizedThinking = normalizeThinkingOverride(thinkingOverride);
+    const hasApiKeyOverride = apiKeyOverride && Object.keys(apiKeyOverride).length > 0;
+
+    // Spreading anything else would send other data than the caller gave.
+    if (
+      (useKitchenBilling || llmOverride || normalizedThinking || hasApiKeyOverride) &&
+      bodyObj != null &&
+      (typeof bodyObj !== "object" || Array.isArray(bodyObj))
+    ) {
+      throw new Error("The body must be an object to take an override, not a list, a text or a number");
+    }
 
     // Add KITCHEN_BILLING_OVERRIDE if specified
     if (useKitchenBilling) {
@@ -474,7 +485,6 @@ export class KitchenClient {
     }
 
     // Add KITCHEN_THINKING_OVERRIDE if thinkingOverride is specified
-    const normalizedThinking = normalizeThinkingOverride(thinkingOverride);
     if (normalizedThinking) {
       bodyObj = {
         ...((bodyObj as Record<string, unknown>) || {}),
@@ -483,7 +493,7 @@ export class KitchenClient {
     }
 
     // Add KITCHEN_APIKEYS_OVERRIDE if apiKeyOverride is specified
-    if (apiKeyOverride && Object.keys(apiKeyOverride).length > 0) {
+    if (hasApiKeyOverride) {
       bodyObj = {
         ...((bodyObj as Record<string, unknown>) || {}),
         KITCHEN_APIKEYS_OVERRIDE: apiKeyOverride,
