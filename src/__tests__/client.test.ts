@@ -100,6 +100,7 @@ describe("KitchenClient", () => {
             "X-Entry-Auth-Code": "test-auth-code",
           },
           body: '{"message":"Hello!"}',
+          redirect: "error",
         },
       );
 
