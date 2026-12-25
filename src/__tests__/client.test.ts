@@ -1771,3 +1771,19 @@ describe("runWithTools and a result that cannot be sent as JSON", () => {
     await expect(sentResult(undefined)).resolves.toMatchObject({ status: "success" });
   });
 });
+
+describe("a full address with slashes at its end", () => {
+  it.each(["/", "///"])("drops %s", async (slashes) => {
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async () => answer({ pipelineRun: {} }));
+    const slashed = madeUpClient(`http://127.0.0.1:1${slashes}`);
+
+    await slashed.sync(params);
+    await slashed.getPipelineRun("run-1");
+
+    expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([
+      "http://127.0.0.1:1/recipe/entry/sync",
+      "http://127.0.0.1:1/pipelineruns/run-1",
+    ]);
+  });
+});

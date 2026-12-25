@@ -311,7 +311,7 @@ export class KitchenClient {
 
     // Check if entryPoint is already a full URL
     if (this.entryPoint.startsWith("http://") || this.entryPoint.startsWith("https://")) {
-      return this.entryPoint;
+      return this.entryPoint.replace(/\/+$/, "");
     }
 
     // Otherwise, treat it as a stage/subdomain name
@@ -330,7 +330,7 @@ export class KitchenClient {
       } else if (url.hostname.endsWith(".entry.on.kitchen")) {
         url.hostname = url.hostname.replace(".entry.on.kitchen", ".api.on.kitchen");
       }
-      return url.toString().replace(/\/$/, "");
+      return url.toString().replace(/\/+$/, "");
     }
 
     return `https://${this.entryPoint}.api.on.kitchen`;
