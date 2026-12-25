@@ -850,6 +850,8 @@ export class KitchenClient {
             const output = await untilAborted(signal, () =>
               handler(toolCall.arguments || {}, toolCall),
             );
+            // Fails here, as this call's error, for a result that cannot be sent.
+            JSON.stringify(output);
             toolResult = createToolResult({
               toolCallId: toolCall.id,
               name: toolCall.name,

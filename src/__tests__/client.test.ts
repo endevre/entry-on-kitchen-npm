@@ -1741,3 +1741,33 @@ describe("runWithTools and a tool without a handler of its own", () => {
     expect(result.error.code).toBe("HANDLER_NOT_FOUND");
   });
 });
+
+describe("runWithTools and a result that cannot be sent as JSON", () => {
+  const cycle: { self?: unknown } = {};
+  cycle.self = cycle;
+
+  const sentResult = async (output: unknown) => {
+    mockFetch.mockReset();
+    mockFetch
+      .mockResolvedValueOnce(answer(toolRequest("t")))
+      .mockResolvedValueOnce(answer({ status: "finished" }));
+    const response = await madeUpClient().runWithTools({
+      ...params,
+      tools: [],
+      handlers: { t: () => output },
+    });
+    expect(response).toEqual({ status: "finished" });
+    return JSON.parse(mockFetch.mock.calls[1][1].body).tool_results[0];
+  };
+
+  it.each([["a BigInt", 1n], ["a cycle", cycle]])("is a tool error for %s", async (_name, output) => {
+    await expect(sentResult(output)).resolves.toMatchObject({
+      status: "error",
+      error: { code: "HANDLER_ERROR" },
+    });
+  });
+
+  it("leaves undefined allowed", async () => {
+    await expect(sentResult(undefined)).resolves.toMatchObject({ status: "success" });
+  });
+});
