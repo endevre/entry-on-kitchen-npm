@@ -552,8 +552,14 @@ describe("runWithTools with a signal", () => {
   });
 
   it("does not report the iteration limit for an abort in the last handler", async () => {
-    const quiet = { maxToolIterations: 1, onToolCall: undefined, onToolResult: undefined };
-    await expect(run(abortNow, quiet)).rejects.toBe(reason);
+    const quiet = { maxToolIterations: 2, onToolCall: undefined, onToolResult: undefined };
+    let calls = 0;
+    // The second of two tools, in the only round that runs them.
+    const last = () => {
+      if (++calls === 2) abortNow();
+    };
+    await expect(run(last, quiet)).rejects.toBe(reason);
+    expect(requests).toHaveLength(1);
   });
 
   it.each([

@@ -815,6 +815,8 @@ export class KitchenClient {
       if (!request) {
         return response;
       }
+      // No request would carry the results of the last round.
+      if (iteration + 1 >= maxToolIterations) break;
 
       const toolResults: LLMToolResult[] = [];
       for (const toolCall of request.tool_calls) {

@@ -89,6 +89,9 @@ An answer that is empty or not JSON, such as a gateway's error page, gives
 `{ status: "error", error, _statusCode }`, also with status 200. So does an error
 status whose JSON is not an object.
 
+`runWithTools` does not run the tools asked for in the last round that
+`maxToolIterations` allows, since no request would carry their results.
+
 ```typescript
 const result = await client.sync({
   recipeId: "abc123",

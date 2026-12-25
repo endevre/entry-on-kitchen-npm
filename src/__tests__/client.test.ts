@@ -1648,3 +1648,47 @@ describe("KitchenClient", () => {
     });
   });
 });
+
+const params = { recipeId: "recipe", entryId: "entry", body: {} };
+
+const madeUpClient = (entryPoint?: string) =>
+  new KitchenClient({ authorization: { kind: "entry_code", code: "made-up-code" }, entryPoint });
+
+const answer = (body: unknown) => ({
+  ok: true,
+  status: 200,
+  statusText: "OK",
+  headers: new Headers(),
+  text: async () => JSON.stringify(body),
+});
+
+const toolRequest = (name: string) => ({
+  status: "requires_tool_outputs",
+  tool_calls: [{ id: "1", name, arguments: {} }],
+  continuation: {},
+});
+
+describe("runWithTools in the last round it is allowed", () => {
+  it.each([1, 3])("runs no tools, with %i rounds", async (maxToolIterations) => {
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async () => answer(toolRequest("t")));
+    const handler = vi.fn();
+    const onToolCall = vi.fn();
+    const onToolResult = vi.fn();
+
+    const result = await madeUpClient().runWithTools({
+      ...params,
+      tools: [],
+      handlers: { t: handler },
+      onToolCall,
+      onToolResult,
+      maxToolIterations,
+    });
+
+    expect(result.error).toBe(`Maximum tool iterations reached (${maxToolIterations})`);
+    expect(mockFetch).toHaveBeenCalledTimes(maxToolIterations);
+    for (const spy of [handler, onToolCall, onToolResult]) {
+      expect(spy).toHaveBeenCalledTimes(maxToolIterations - 1);
+    }
+  });
+});
