@@ -130,6 +130,15 @@ function requireString(value: unknown): string {
 }
 
 /**
+ * Closes the connection behind a reader, however far it was read. The cancel is
+ * not waited for: a body may never answer it, and that must not hold the caller.
+ */
+function closeReader(reader: ReadableStreamDefaultReader<Uint8Array>, reason: unknown): void {
+  reader.cancel(reason).catch(() => {});
+  reader.releaseLock();
+}
+
+/**
  * Splits streamed text into complete JSON objects and JSON strings, keeping
  * state between calls so the result does not depend on where chunks are split.
  *
@@ -658,14 +667,7 @@ export class KitchenClient {
         }
       }
     } finally {
-      if (signal?.aborted) {
-        try {
-          await reader.cancel(signal.reason);
-        } catch {
-          // The fetch implementation may already have cancelled the reader.
-        }
-      }
-      reader.releaseLock();
+      closeReader(reader, signal?.reason);
     }
   }
 
@@ -896,6 +898,7 @@ export class KitchenClient {
         }
         sawMeaningfulEvent = true;
         yield await this.hydrateTerminalEvent(event, options.signal);
+        if (this.isTerminalStreamEvent(event)) return;
       }
 
       if (retry) {
@@ -1026,7 +1029,8 @@ export class KitchenClient {
     let runId = initialRunId;
     let lastSeq = afterSeq;
     let reconnects = 0;
-    let source: AsyncIterable<StreamEvent> = runId
+    // Null while the missed events are still to be looked up.
+    let source: AsyncIterable<StreamEvent> | null = runId
       ? this.resumePipelineRunStream(runId, { after: lastSeq, signal })
       : this.stream(streamParams);
 
@@ -1084,8 +1088,18 @@ export class KitchenClient {
 
     while (true) {
       signal?.throwIfAborted();
+      let failure: unknown;
       try {
-        let sawTerminal = false;
+        if (!source) {
+          for await (const { event, terminal } of yieldMissedEventsAndMaybeTerminal(this, runId!)) {
+            yield event;
+            if (terminal) return;
+          }
+
+          await this.waitForReconnect(reconnectDelayMs, signal);
+          source = this.resumePipelineRunStream(runId!, { after: lastSeq, signal });
+        }
+
         for await (const rawEvent of source) {
           signal?.throwIfAborted();
           const event = await this.hydrateTerminalEvent(rawEvent, signal);
@@ -1094,48 +1108,28 @@ export class KitchenClient {
           yield event;
 
           if (this.isTerminalStreamEvent(event)) {
-            sawTerminal = true;
             return;
           }
         }
 
-        if (sawTerminal) {
-          return;
-        }
-
-        if (!runId) {
-          throw new Error("Resumable stream closed before terminal event and before a runId was emitted");
-        }
-
-        if (reconnects >= maxReconnects) {
-          throw new Error(
-            `Resumable stream closed before terminal event after ${maxReconnects} reconnect attempts for run ${runId}`,
-          );
-        }
-
-        reconnects += 1;
-        for await (const { event, terminal } of yieldMissedEventsAndMaybeTerminal(this, runId)) {
-          yield event;
-          if (terminal) return;
-        }
-
-        await this.waitForReconnect(reconnectDelayMs, signal);
-        source = this.resumePipelineRunStream(runId, { after: lastSeq, signal });
+        failure = new Error(
+          runId
+            ? `Resumable stream closed before terminal event after ${maxReconnects} reconnect attempts for run ${runId}`
+            : "Resumable stream closed before terminal event and before a runId was emitted",
+        );
       } catch (error) {
-        signal?.throwIfAborted();
-        if (!runId || reconnects >= maxReconnects || error instanceof MalformedCredentialError) {
-          throw error;
-        }
-
-        reconnects += 1;
-        for await (const { event, terminal } of yieldMissedEventsAndMaybeTerminal(this, runId)) {
-          yield event;
-          if (terminal) return;
-        }
-
-        await this.waitForReconnect(reconnectDelayMs, signal);
-        source = this.resumePipelineRunStream(runId, { after: lastSeq, signal });
+        failure = error;
       }
+
+      signal?.throwIfAborted();
+      if (!runId || reconnects >= maxReconnects || failure instanceof MalformedCredentialError) {
+        throw failure;
+      }
+
+      reconnects += 1;
+      // After a stopped stream the look-up comes at once; a failed look-up waits first.
+      if (!source) await this.waitForReconnect(reconnectDelayMs, signal);
+      source = null;
     }
   }
 
@@ -1195,14 +1189,7 @@ export class KitchenClient {
         if (done) break;
       }
     } finally {
-      if (signal?.aborted) {
-        try {
-          await reader.cancel(signal.reason);
-        } catch {
-          // The fetch implementation may already have cancelled the reader.
-        }
-      }
-      reader.releaseLock();
+      closeReader(reader, signal?.reason);
     }
   }
 
@@ -1260,6 +1247,7 @@ export class KitchenClient {
         }
         sawMeaningfulEvent = true;
         yield await this.hydrateTerminalEvent(event, signal);
+        if (this.isTerminalStreamEvent(event)) return;
       }
 
       if (retry) {
