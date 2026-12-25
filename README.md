@@ -65,7 +65,7 @@ before the request is sent. A second authorization failure is
 returned to the caller without retrying again.
 
 No request that carries a code or token follows a redirect: the call rejects with
-the error of the runtime's `fetch`.
+an error that says so.
 
 ### Methods
 

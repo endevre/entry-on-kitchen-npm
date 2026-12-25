@@ -503,6 +503,23 @@ export class KitchenClient {
     return JSON.stringify(bodyObj);
   }
 
+  /** fetch() for a request that carries a code or token: a redirect is an error. */
+  private async fetchWithCredentials(url: string, init: RequestInit): Promise<Response> {
+    // Not "error", which Cloudflare Workers refuse before they send anything.
+    const response = await fetch(url, { ...init, redirect: "manual" });
+    // A browser hides a redirect it did not follow behind the status 0.
+    const redirected = response.type === "opaqueredirect" ||
+      (response.status >= 300 && response.status < 400);
+    if (!redirected) return response;
+
+    // Frees the connection. Not waited for: a body may never answer the cancel.
+    response.body?.cancel().catch(() => {});
+    const status = response.status ? ` (status ${response.status})` : "";
+    throw new Error(
+      `The server answered with a redirect${status}, which is not followed because the request carries credentials`,
+    );
+  }
+
   /**
    * Make an HTTP request using native fetch
    */
@@ -514,11 +531,10 @@ export class KitchenClient {
   ): Promise<HttpResponse & { isJson: boolean }> {
     let forceRefresh = false;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const response = await fetch(url, {
+      const response = await this.fetchWithCredentials(url, {
         method: "POST",
         headers: await this.getHeaders(customHeaders, forceRefresh, signal),
         body,
-        redirect: "error",
         ...(signal ? { signal } : {}),
       });
 
@@ -595,10 +611,9 @@ export class KitchenClient {
     let forceRefresh = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       signal?.throwIfAborted();
-      const response = await fetch(url, {
+      const response = await this.fetchWithCredentials(url, {
         method: "GET",
         headers: await this.getHeaders(undefined, forceRefresh, signal),
-        redirect: "error",
         ...(signal ? { signal } : {}),
       });
       const { data } = await this.parseResponse(response);
@@ -939,10 +954,9 @@ export class KitchenClient {
     params.set("after", String(options.after || 0));
     let forceRefresh = false;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const response = await fetch(`${this.getBaseUrl()}/resumestream/${runId}?${params.toString()}`, {
+      const response = await this.fetchWithCredentials(`${this.getBaseUrl()}/resumestream/${runId}?${params.toString()}`, {
         method: "GET",
         headers: await this.getHeaders(undefined, forceRefresh, options.signal),
-        redirect: "error",
         ...(options.signal ? { signal: options.signal } : {}),
       });
 
@@ -1291,11 +1305,10 @@ export class KitchenClient {
 
     let forceRefresh = false;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const response = await fetch(url, {
+      const response = await this.fetchWithCredentials(url, {
         method: "POST",
         headers: await this.getHeaders(requestHeaders, forceRefresh, signal),
         body: stringifiedBody,
-        redirect: "error",
         ...(signal ? { signal } : {}),
       });
 

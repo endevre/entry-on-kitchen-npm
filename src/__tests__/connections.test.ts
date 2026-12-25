@@ -617,18 +617,65 @@ describe("a redirect", () => {
     getPipelineRunEvents: () => client.getPipelineRunEvents("run-1"),
   };
 
-  describe.each([301, 302, 303, 307, 308])("with status %i", (status) => {
+  const refused = (status?: number) =>
+    `The server answered with a redirect${status ? ` (status ${status})` : ""}, ` +
+    "which is not followed because the request carries credentials";
+
+  const thrownBy = (call: Promise<unknown>) =>
+    call.then(() => undefined, (thrown: Error) => thrown);
+
+  describe.each([300, 301, 302, 303, 304, 307, 308])("with status %i", (status) => {
     it.each(Object.keys(calls))("is not followed by %s", async (name) => {
       reply = (path) => (response) => {
         if (path === "/elsewhere") return json({ status: "finished" })(response);
         response.writeHead(status, { Location: "/elsewhere" });
         response.end();
       };
-      const error = await calls[name]().then(() => undefined, (thrown) => thrown);
-      expect(`${error?.message} ${error?.cause?.message}`).toMatch(/redirect/i);
-      expect(`${error?.message} ${error?.cause?.message}`).not.toMatch(/made-up-code|elsewhere/);
+      const error = await thrownBy(calls[name]());
+      expect(error?.message).toBe(refused(status));
       expect(requests).toHaveLength(1);
     });
+  });
+
+  it.each(Object.keys(calls))("closes the connection of %s, whose body never ends", async (name) => {
+    reply = () => (response) => {
+      response.writeHead(307, { Location: "/elsewhere" });
+      const timer = setInterval(() => response.write("x".repeat(65536)), 5);
+      response.on("close", () => clearInterval(timer));
+    };
+    // Held on to, so that garbage collection cannot close the connection for us.
+    const held: Response[] = [];
+    const send = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (...args) => {
+      held.push(await send(...args));
+      return held[held.length - 1];
+    });
+    await expect(calls[name]()).rejects.toThrow(refused(307));
+    await closed[0];
+    expect(requests).toHaveLength(1);
+  });
+
+  it("is not taken for an expired authorization", async () => {
+    reply = () => answer(307, JSON.stringify({ error: "Authorization expired or invalid" }));
+    const getToken = vi.fn(() => "made-up-token");
+    await expect(bearer(getToken).sync(params)).rejects.toThrow(refused(307));
+    expect(getToken).toHaveBeenCalledTimes(1);
+    expect(requests).toHaveLength(1);
+  });
+
+  it.each([
+    ["is done", () => Promise.resolve()],
+    ["fails", () => Promise.reject(new Error("cancel failed"))],
+    ["never ends", () => new Promise<void>(() => {})],
+  ])("that a browser hides gives the error when the cancel %s", async (_name, behaviour) => {
+    const cancel = vi.fn(behaviour);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      { type: "opaqueredirect", status: 0, ok: false, body: { cancel } } as unknown as Response,
+    );
+    for (const call of Object.values(calls)) {
+      expect((await thrownBy(call()))?.message).toBe(refused());
+    }
+    expect(cancel).toHaveBeenCalledTimes(Object.keys(calls).length);
   });
 });
 
