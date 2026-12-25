@@ -78,8 +78,13 @@ Execute a recipe synchronously and wait for the complete result.
 - `llmOverride` (string, optional): Override the LLM model (e.g., "gpt-4", "claude-3")
 - `thinkingOverride` (string, optional): Standardized runtime thinking level: `off`, `low`, `medium`, `high`, `xhigh`, or `max`
 - `apiKeyOverride` (object, optional): Override API keys for external services
+- `signal` (`AbortSignal`, optional): Stop waiting; the call rejects with the signal's reason
 
 **Returns:** `Promise<KitchenResponse>`
+
+An answer that is empty or not JSON, such as a gateway's error page, gives
+`{ status: "error", error, _statusCode }`, also with status 200. So does an error
+status whose JSON is not an object.
 
 ```typescript
 const result = await client.sync({
@@ -98,6 +103,24 @@ if (result._statusCode && result._statusCode !== 200) {
   console.log("Success:", result.result);
 }
 ```
+
+`sync` waits as long as the server takes. To give up sooner, pass a signal
+(`runWithTools` takes one too):
+
+```typescript
+try {
+  const result = await client.sync({
+    recipeId: "abc123",
+    entryId: "def456",
+    body: { message: "Hello!" },
+    signal: AbortSignal.timeout(10 * 60 * 1000),
+  });
+} catch (error) {
+  // A "TimeoutError" after ten minutes
+}
+```
+
+Giving up ends the waiting, not the run on the server.
 
 #### `stream(params)`
 

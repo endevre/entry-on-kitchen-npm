@@ -199,6 +199,8 @@ export interface SyncParams {
   headers?: Record<string, string>;
   /** Optional parent agent/session metadata for durable run tracing */
   agentMetadata?: AgentRunMetadata;
+  /** Stop waiting: the call rejects with the signal's reason. The run is not stopped. */
+  signal?: AbortSignal;
 }
 
 export type ToolHandler = (

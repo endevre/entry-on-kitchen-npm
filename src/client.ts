@@ -139,6 +139,33 @@ function closeReader(reader: ReadableStreamDefaultReader<Uint8Array>, reason: un
 }
 
 /**
+ * Starts the work and settles as it does, or rejects with the signal's reason as
+ * soon as that aborts. Work that has not started by then is not started, and a
+ * later failure of work that was left running is ignored.
+ */
+async function untilAborted<T>(
+  signal: AbortSignal | undefined,
+  start: () => T | Promise<T>,
+): Promise<T> {
+  if (!signal) return await start();
+  signal.throwIfAborted();
+
+  let onAbort = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    // The executor turns a synchronous throw into a rejection that the race handles.
+    const result = await Promise.race([new Promise<T>((resolve) => resolve(start())), aborted]);
+    signal.throwIfAborted();
+    return result;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
  * Splits streamed text into complete JSON objects and JSON strings, keeping
  * state between calls so the result does not depend on where chunks are split.
  *
@@ -473,16 +500,19 @@ export class KitchenClient {
     url: string,
     body: string,
     customHeaders?: Record<string, string>,
-  ): Promise<HttpResponse> {
+    signal?: AbortSignal,
+  ): Promise<HttpResponse & { isJson: boolean }> {
     let forceRefresh = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       const response = await fetch(url, {
         method: "POST",
-        headers: await this.getHeaders(customHeaders, forceRefresh),
+        headers: await this.getHeaders(customHeaders, forceRefresh, signal),
         body,
+        ...(signal ? { signal } : {}),
       });
 
-      const data = await this.parseResponse(response);
+      const { data, isJson } = await this.parseResponse(response);
+      signal?.throwIfAborted();
       if (attempt === 0 && this.shouldRetryInitialRequest(response.status, data)) {
         forceRefresh = true;
         continue;
@@ -490,6 +520,7 @@ export class KitchenClient {
 
       return {
         data,
+        isJson,
         status: response.status,
         statusText: response.statusText,
       };
@@ -499,23 +530,20 @@ export class KitchenClient {
   }
 
   /**
-   * Parse response JSON gracefully
+   * Parse response JSON gracefully. Text that is not JSON is returned as it is.
    */
-  private async parseResponse(response: Response): Promise<unknown> {
+  private async parseResponse(response: Response): Promise<{ data: unknown; isJson: boolean }> {
     if (typeof response.text !== "function") {
       if (typeof response.json === "function") {
-        return await response.json();
+        return { data: await response.json(), isJson: true };
       }
-      return "";
+      return { data: "", isJson: false };
     }
     const text = await response.text();
-    if (!text) {
-      return "";
-    }
     try {
-      return JSON.parse(text);
+      return { data: JSON.parse(text), isJson: true };
     } catch {
-      return text;
+      return { data: text, isJson: false };
     }
   }
 
@@ -561,7 +589,7 @@ export class KitchenClient {
         headers: await this.getHeaders(undefined, forceRefresh, signal),
         ...(signal ? { signal } : {}),
       });
-      const data = await this.parseResponse(response);
+      const { data } = await this.parseResponse(response);
       signal?.throwIfAborted();
       if (response.ok) {
         return data as T;
@@ -713,7 +741,9 @@ export class KitchenClient {
       apiKeyOverride,
       headers,
       agentMetadata,
+      signal,
     } = params;
+    signal?.throwIfAborted();
     const url = `${this.getBaseUrl()}/${recipeId}/${entryId}/sync`;
     const stringifiedBody = this.prepareBody(
       body,
@@ -723,7 +753,22 @@ export class KitchenClient {
       thinkingOverride,
     );
 
-    const response = await this.httpRequest(url, stringifiedBody, this.mergeHeaders(headers, agentMetadata));
+    const requestHeaders = this.mergeHeaders(headers, agentMetadata);
+    // The token provider and the body need not heed the signal, so it is watched here.
+    const response = await untilAborted(signal, () =>
+      this.httpRequest(url, stringifiedBody, requestHeaders, signal),
+    );
+
+    const { data } = response;
+    const isObject = typeof data === "object" && data !== null && !Array.isArray(data);
+    // Neither a result nor an error to pass on, such as a gateway's error page.
+    if (!response.isJson || (response.status !== 200 && !isObject)) {
+      return {
+        status: "error",
+        error: `The server answered with status ${response.status} but without a usable JSON answer`,
+        _statusCode: response.status,
+      };
+    }
 
     // If we got an error response, return it with status code
     if (response.status !== 200) {
@@ -752,6 +797,7 @@ export class KitchenClient {
       body,
       ...syncParams
     } = params;
+    const { signal } = syncParams;
 
     let currentBody: unknown = withTools(body, tools);
     let lastResponse: KitchenResponse | null = null;
@@ -771,7 +817,7 @@ export class KitchenClient {
       const toolResults: LLMToolResult[] = [];
       for (const toolCall of request.tool_calls) {
         if (onToolCall) {
-          await onToolCall(toolCall);
+          await untilAborted(signal, () => onToolCall(toolCall));
         }
 
         const handler = handlers[toolCall.name];
@@ -785,13 +831,16 @@ export class KitchenClient {
           });
         } else {
           try {
-            const output = await handler(toolCall.arguments || {}, toolCall);
+            const output = await untilAborted(signal, () =>
+              handler(toolCall.arguments || {}, toolCall),
+            );
             toolResult = createToolResult({
               toolCallId: toolCall.id,
               name: toolCall.name,
               output,
             });
           } catch (error) {
+            signal?.throwIfAborted();
             toolResult = createToolError({
               toolCallId: toolCall.id,
               name: toolCall.name,
@@ -802,7 +851,7 @@ export class KitchenClient {
         }
 
         if (onToolResult) {
-          await onToolResult(toolResult);
+          await untilAborted(signal, () => onToolResult(toolResult));
         }
         toolResults.push(toolResult);
       }
@@ -877,7 +926,7 @@ export class KitchenClient {
       });
 
       if (!response.ok) {
-        const data = await this.parseResponse(response);
+        const { data } = await this.parseResponse(response);
         options.signal?.throwIfAborted();
         if (attempt === 0 && this.canRefreshAuthorization() &&
           this.shouldRetryAuthorization(response.status, data)) {
@@ -1227,7 +1276,7 @@ export class KitchenClient {
       });
 
       if (!response.ok) {
-        const data = await this.parseResponse(response);
+        const { data } = await this.parseResponse(response);
         signal?.throwIfAborted();
         if (attempt === 0 && this.shouldRetryInitialRequest(response.status, data)) {
           forceRefresh = true;
