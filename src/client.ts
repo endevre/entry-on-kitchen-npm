@@ -723,7 +723,7 @@ export class KitchenClient {
    *   body: { message: "Hello!" }
    * });
    *
-   * if (result._statusCode && result._statusCode !== 200) {
+   * if (result.status === "error" || (result._statusCode && result._statusCode !== 200)) {
    *   console.error("Error:", result.error);
    * } else {
    *   console.log("Result:", result.result);

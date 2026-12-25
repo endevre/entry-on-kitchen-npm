@@ -97,7 +97,7 @@ const result = await client.sync({
   },
 });
 
-if (result._statusCode && result._statusCode !== 200) {
+if (result.status === "error" || (result._statusCode && result._statusCode !== 200)) {
   console.error("Error:", result.error);
 } else {
   console.log("Success:", result.result);
@@ -320,7 +320,7 @@ try {
   });
 
   // Check for error response
-  if (result._statusCode && result._statusCode !== 200) {
+  if (result.status === "error" || (result._statusCode && result._statusCode !== 200)) {
     console.error("Request failed:", result.error);
     return;
   }
