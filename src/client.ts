@@ -29,6 +29,7 @@ type HeadersObject = Record<string, string>;
 
 const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "low", "medium", "high", "xhigh", "max"]);
 const AUTHORIZATION_EXPIRED_MESSAGE = "Authorization expired or invalid";
+const MAX_RECOVERY_EVENT_PAGES = 1000;
 
 /** A safe error raised when a bearer provider cannot supply a usable token. */
 export class KitchenAuthorizationError extends Error {
@@ -42,6 +43,9 @@ export class KitchenAuthorizationError extends Error {
 
 /** Not worth a retry: asking again is not a fix for a malformed credential. */
 class MalformedCredentialError extends KitchenAuthorizationError {}
+
+/** Not worth a retry: events that are no longer available cannot be fetched again. */
+class UnrecoverableStreamGapError extends Error {}
 
 /**
  * Trims a credential, or refuses one that cannot be sent. The error from fetch
@@ -616,9 +620,14 @@ export class KitchenClient {
         headers: await this.getHeaders(undefined, forceRefresh, signal),
         ...(signal ? { signal } : {}),
       });
-      const { data } = await this.parseResponse(response);
+      const { data, isJson } = await this.parseResponse(response);
       signal?.throwIfAborted();
       if (response.ok) {
+        if (!isJson) {
+          throw new Error(
+            `The server answered with status ${response.status} but without a usable JSON answer`,
+          );
+        }
         return data as T;
       }
 
@@ -910,6 +919,16 @@ export class KitchenClient {
       runId,
       options.signal,
     );
+    if (
+      !response ||
+      typeof response !== "object" ||
+      Array.isArray(response) ||
+      !response.pipelineRun ||
+      typeof response.pipelineRun !== "object" ||
+      Array.isArray(response.pipelineRun)
+    ) {
+      throw new Error("The server answered without a usable pipeline run status");
+    }
     return response.pipelineRun;
   }
 
@@ -921,11 +940,23 @@ export class KitchenClient {
     if (options.after !== undefined) params.set("after", String(options.after));
     if (options.limit !== undefined) params.set("limit", String(options.limit));
     const query = params.toString();
-    return await this.fetchJson<PipelineRunEventsResponse>(
+    const response = await this.fetchJson<PipelineRunEventsResponse>(
       `${this.getApiBaseUrl()}/pipelineruns/${runId}/events${query ? `?${query}` : ""}`,
       runId,
       options.signal,
     );
+    if (
+      !response ||
+      typeof response !== "object" ||
+      Array.isArray(response) ||
+      !Array.isArray(response.events)
+    ) {
+      throw new Error("The server answered without a usable events list");
+    }
+    if (response.events.some((item) => !item || typeof item !== "object" || Array.isArray(item))) {
+      throw new Error("The server answered with a malformed event in the events list");
+    }
+    return response;
   }
 
   async fetchPipelineRunFinalPayload(
@@ -1058,7 +1089,7 @@ export class KitchenClient {
   ): StreamEvent {
     const terminalType = status.status === "finished" ? "end" : "error";
     const finalSeq =
-      typeof status.stream?.finalSeq === "number"
+      typeof status.stream?.finalSeq === "number" && Number.isFinite(status.stream.finalSeq)
         ? status.stream.finalSeq
         : lastSeq + 1;
 
@@ -1134,25 +1165,70 @@ export class KitchenClient {
       self: KitchenClient,
       activeRunId: string,
     ): AsyncIterable<{ event: StreamEvent; terminal: boolean }> {
-      signal?.throwIfAborted();
-      const eventSnapshot = await self.getPipelineRunEvents(activeRunId, { after: lastSeq, signal });
-      signal?.throwIfAborted();
-      for (const rawEvent of eventSnapshot.events || []) {
+      const fetchAndYieldEvents = async function* (): AsyncIterable<{
+        event: StreamEvent;
+        terminal: boolean;
+      }> {
         signal?.throwIfAborted();
-        const event = await self.hydrateTerminalEvent(rawEvent, signal);
+        const eventSnapshot = await self.getPipelineRunEvents(activeRunId, {
+          after: lastSeq,
+          signal,
+        });
         signal?.throwIfAborted();
-        remember(event);
-        yield { event, terminal: self.isTerminalStreamEvent(event) };
+        for (const rawEvent of eventSnapshot.events) {
+          signal?.throwIfAborted();
+          if (typeof rawEvent.seq === "number" && rawEvent.seq <= lastSeq) {
+            continue;
+          }
+          const event = await self.hydrateTerminalEvent(rawEvent, signal);
+          signal?.throwIfAborted();
+          remember(event);
+          yield { event, terminal: self.isTerminalStreamEvent(event) };
 
-        if (self.isTerminalStreamEvent(event)) {
-          return;
+          if (self.isTerminalStreamEvent(event)) {
+            return;
+          }
         }
+      };
+
+      for await (const item of fetchAndYieldEvents()) {
+        yield item;
+        if (item.terminal) return;
       }
 
       const status = await self.getPipelineRun(activeRunId, { signal });
       signal?.throwIfAborted();
       if (self.isPipelineRunActive(status.status)) {
         return;
+      }
+
+      const finalSeq =
+        typeof status.stream?.finalSeq === "number" && Number.isFinite(status.stream.finalSeq)
+          ? status.stream.finalSeq
+          : undefined;
+      const eventsAvailable = status.stream?.eventsAvailable !== false;
+
+      if (finalSeq !== undefined && eventsAvailable && lastSeq < finalSeq) {
+        for (let page = 0; page < MAX_RECOVERY_EVENT_PAGES && lastSeq < finalSeq; page++) {
+          const seqBefore = lastSeq;
+          for await (const item of fetchAndYieldEvents()) {
+            yield item;
+            if (item.terminal) return;
+          }
+          if (lastSeq <= seqBefore) {
+            break;
+          }
+        }
+      }
+
+      if (finalSeq !== undefined && lastSeq < finalSeq - 1) {
+        const message =
+          `Missing stream events for run ${activeRunId}: ` +
+          `received up to seq ${lastSeq} before final seq ${finalSeq}`;
+        if (!eventsAvailable) {
+          throw new UnrecoverableStreamGapError(message);
+        }
+        throw new Error(message);
       }
 
       const finalPayload = status.finalPayloadRef
@@ -1206,7 +1282,12 @@ export class KitchenClient {
       }
 
       signal?.throwIfAborted();
-      if (!runId || reconnects >= maxReconnects || failure instanceof MalformedCredentialError) {
+      if (
+        !runId ||
+        reconnects >= maxReconnects ||
+        failure instanceof MalformedCredentialError ||
+        failure instanceof UnrecoverableStreamGapError
+      ) {
         throw failure;
       }
 

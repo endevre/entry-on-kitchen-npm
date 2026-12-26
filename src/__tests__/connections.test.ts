@@ -323,6 +323,171 @@ describe("streamResumable after a stream that stopped early", () => {
     expect(requests).toEqual([STREAM, events(1), events(1), STATUS]);
   });
 
+  it("fetches remaining events when the run finishes between the events and status look-ups", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [
+        json({ events: [event(2)] }),
+        json({ events: [event(3), event(4), event(5, "end")] }),
+      ],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+      ],
+    });
+    const items = await run();
+    expect(seqs(items)).toEqual([1, 2, 3, 4, 5]);
+    expect(items[items.length - 1]?.type).toBe("end");
+    expect(requests).toEqual([STREAM, events(1), STATUS, events(2)]);
+  });
+
+  it("follows paginated events responses until the terminal event is delivered", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [
+        json({ events: [event(2)] }),
+        json({ events: [event(3)] }),
+        json({ events: [event(4)] }),
+        json({ events: [event(5, "end")] }),
+      ],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+      ],
+    });
+    const items = await run();
+    expect(seqs(items)).toEqual([1, 2, 3, 4, 5]);
+    expect(items[items.length - 1]?.type).toBe("end");
+    expect(requests).toEqual([STREAM, events(1), STATUS, events(2), events(3), events(4)]);
+  });
+
+  it("synthesizes the terminal event after catching up through finalSeq - 1", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [
+        json({ events: [event(2)] }),
+        json({ events: [event(3), event(4)] }),
+        none,
+      ],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+      ],
+    });
+    const items = await run();
+    expect(seqs(items)).toEqual([1, 2, 3, 4, 5]);
+    expect(items[items.length - 1]?.type).toBe("end");
+    expect(requests).toEqual([STREAM, events(1), STATUS, events(2), events(4)]);
+  });
+
+  it.each([
+    ["returns no more events", none],
+    ["repeats already-seen events without advancing", json({ events: [event(2)] })],
+  ])("errors instead of skipping events when catch-up %s", async (_name, stalled) => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2)] }), stalled],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+      ],
+    });
+    const items: StreamEvent[] = [];
+    await expect(run({ maxReconnects: 1 }, items)).rejects.toThrow(
+      "Missing stream events for run run-1: received up to seq 2 before final seq 5",
+    );
+    expect(seqs(items)).toEqual([1, 2]);
+  });
+
+  it("fails immediately without retrying when events are unavailable and a gap remains", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2)] })],
+      [STATUS]: [
+        json({
+          pipelineRun: {
+            runId: "run-1",
+            status: "finished",
+            stream: { finalSeq: 5, eventsAvailable: false },
+          },
+        }),
+      ],
+    });
+    const items: StreamEvent[] = [];
+    await expect(run({ maxReconnects: 3 }, items)).rejects.toThrow(
+      "Missing stream events for run run-1: received up to seq 2 before final seq 5",
+    );
+    expect(seqs(items)).toEqual([1, 2]);
+    expect(requests).toEqual([STREAM, events(1), STATUS]);
+  });
+
+  it("synthesizes the terminal event when events are unavailable and only the terminal seq remains", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2), event(3), event(4)] })],
+      [STATUS]: [
+        json({
+          pipelineRun: {
+            runId: "run-1",
+            status: "finished",
+            stream: { finalSeq: 5, eventsAvailable: false },
+          },
+        }),
+      ],
+    });
+    const items = await run();
+    expect(seqs(items)).toEqual([1, 2, 3, 4, 5]);
+    expect(items[items.length - 1]?.type).toBe("end");
+    expect(requests).toEqual([STREAM, events(1), STATUS]);
+  });
+
+  it.each([
+    ["HTML", "<html><body>proxy error</body></html>", "without a usable JSON answer"],
+    ["truncated JSON", '{"events":[', "without a usable JSON answer"],
+    ["missing events field", "{}", "without a usable events list"],
+    ["non-array events field", '{"events":"none"}', "without a usable events list"],
+    ["null", "null", "without a usable events list"],
+    ["array", "[]", "without a usable events list"],
+    ["malformed event entry", '{"events":[null]}', "malformed event in the events list"],
+  ])("errors when the events look-up answers 200 with %s", async (_name, body, expectedError) => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [answer(200, body)],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+      ],
+    });
+    const items: StreamEvent[] = [];
+    await expect(run({ maxReconnects: 1 }, items)).rejects.toThrow(expectedError);
+    expect(seqs(items)).toEqual([1]);
+    expect(requests).toEqual([STREAM, events(1)]);
+  });
+
+  it("recovers when a transient 200 HTML events look-up succeeds on retry", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [
+        answer(200, "<html><body>temporary</body></html>"),
+        json({ events: [event(2), event(3, "end")] }),
+      ],
+    });
+    const items = await run({ maxReconnects: 2 });
+    expect(seqs(items)).toEqual([1, 2, 3]);
+    expect(requests).toEqual([STREAM, events(1), events(1)]);
+  });
+
+  it.each([
+    ["HTML", "<html><body>proxy error</body></html>", "without a usable JSON answer"],
+    ["missing pipelineRun", "{}", "without a usable pipeline run status"],
+    ["non-object pipelineRun", '{"pipelineRun":null}', "without a usable pipeline run status"],
+  ])("errors when the status look-up answers 200 with %s", async (_name, body, expectedError) => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [none],
+      [STATUS]: [answer(200, body)],
+    });
+    const items: StreamEvent[] = [];
+    await expect(run({ maxReconnects: 1 }, items)).rejects.toThrow(expectedError);
+    expect(seqs(items)).toEqual([1]);
+    expect(requests).toEqual([STREAM, events(1), STATUS]);
+  });
+
   it("gives up at once without a run id", async () => {
     script({ [PATHS.stream]: [finish({ type: "start", time: 0, data: {} })] });
     await expect(run()).rejects.toThrow("before a runId was emitted");
