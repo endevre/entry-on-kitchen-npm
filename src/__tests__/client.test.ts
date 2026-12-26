@@ -1600,5 +1600,51 @@ describe("KitchenClient", () => {
       // Result: "ABXXC"
       expect(result).toBe("ABXXC");
     });
+
+    it("should insert a very large text", () => {
+      const big = "x".repeat(10_000_000);
+      const result = applyDelta("ab", [["i", 1, big]]);
+      expect(result.length).toBe(big.length + 2);
+      expect(result === `a${big}b`).toBe(true);
+    });
+
+    // Delta values are untrusted: these results must not change.
+    it.each<[unknown[], string]>([
+      [[["i", 99, "X"]], "abcdeX"],
+      [[["i", -1, "X"]], "abcdXe"],
+      [[["i", -99, "X"]], "Xabcde"],
+      [[["i", 1.5, "X"]], "aXbcde"],
+      [[["i", NaN, "X"]], "Xabcde"],
+      [[["d", 99]], "abcde"],
+      [[["d", -1]], "abcd"],
+      [[["d", -2, 5]], "abc"],
+      [[["d", -99, 2]], "cde"],
+      [[["d", 1, 0]], "abcde"],
+      [[["d", 1, -3]], "abcde"],
+      [[["d", 1, undefined]], "abcde"],
+      [[["d", 1, 1.9]], "acde"],
+      [[["d", 1, Infinity]], "a"],
+      [[["d"]], "bcde"],
+      [[["d", 1, -3], ["i", 0, "X"]], "abcXde"],
+      [[["d", 4, 3], ["i", 4, "X"]], "aXbcd"],
+      [[["d", 1, undefined], ["i", 3, "X"]], "Xabcde"],
+      [[["i", 0, "12"], ["d", 1, 2], ["i", 5, "3"]], "12ade3"],
+      [[["r", 0, "X"], ["x"]], "abcde"],
+      [[], "abcde"],
+      [[["i", 1, "\u{1F600}"], ["d", 1, 1]], "a\u{1F600}cde"],
+      [[["i", 1, "\u{1F600}"], ["i", 0, "-"]], "a\ud83d-\ude00bcde"],
+      [[["i", 1, "\ud83d"], ["i", 1, "\ude00"]], "a\u{1F600}bcde"],
+    ])("should apply %j", (delta, expected) => {
+      expect(applyDelta("abcde", delta as DeltaOperation[])).toBe(expected);
+    });
+
+    it("should reject values that are not text", () => {
+      for (const value of [undefined, null, 5, {}, ["a"]]) {
+        expect(() => applyDelta(value as string, [])).toThrow(TypeError);
+        expect(() =>
+          applyDelta("abcde", [["i", 0, value as string]]),
+        ).toThrow(TypeError);
+      }
+    });
   });
 });
