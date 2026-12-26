@@ -611,17 +611,181 @@ describe("streamResumable after a stream that stopped early", () => {
   });
 
   it("propagates abort during the optional final events look-up at finalSeq - 1", async () => {
+    let markOptionalLookupStarted!: () => void;
+    const optionalLookupStarted = new Promise<void>((resolve) => {
+      markOptionalLookupStarted = resolve;
+    });
     script({
       [PATHS.stream]: [finish(event(1))],
-      [PATHS.events]: [json({ events: [event(2), event(3), event(4)] }), silent],
+      [PATHS.events]: [
+        json({ events: [event(2), event(3), event(4)] }),
+        (response) => {
+          markOptionalLookupStarted();
+          silent(response);
+        },
+      ],
       [STATUS]: [
         json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
       ],
     });
     const controller = new AbortController();
     const consuming = run({ signal: controller.signal });
-    setTimeout(() => controller.abort(new DOMException("Stopped", "AbortError")), 50);
+    await optionalLookupStarted;
+    controller.abort(new DOMException("Stopped", "AbortError"));
     await expect(consuming).rejects.toMatchObject({ name: "AbortError", message: "Stopped" });
+  });
+
+  it.each([
+    [
+      "missing seq",
+      { runId: "run-1", type: "end", time: 3, data: { status: "finished" }, statusCode: 200 },
+      "Malformed stream event for run run-1: missing seq after seq 2",
+    ],
+    [
+      "non-numeric seq",
+      { runId: "run-1", seq: "3", type: "end", time: 3, data: { status: "finished" }, statusCode: 200 },
+      "Malformed stream event for run run-1: invalid seq 3",
+    ],
+  ])("errors when resumed SSE sends a durable event with %s", async (_name, badEvent, expectedError) => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2)] })],
+      [STATUS]: [running],
+      [PATHS.resume]: [finish(badEvent)],
+    });
+    const items: StreamEvent[] = [];
+    await expect(run({ maxReconnects: 1 }, items)).rejects.toThrow(expectedError);
+    expect(seqs(items)).toEqual([1, 2]);
+  });
+
+  it("errors when resuming from afterSeq 0 starts past seq 1 on SSE or REST", async () => {
+    script({
+      [PATHS.resume]: [finish(event(4), event(5, "end"))],
+      [PATHS.events]: [json({ events: [event(4), event(5, "end")] })],
+    });
+    const items: StreamEvent[] = [];
+    await expect(
+      run({ runId: "run-1", afterSeq: 0, maxReconnects: 1 }, items),
+    ).rejects.toThrow("Missing stream events for run run-1: expected seq 1, received seq 4");
+    expect(items).toEqual([]);
+  });
+
+  it("errors when status reports stream.finalSeq behind or equal to already-delivered non-terminal seq", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2), event(3)] })],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 2 } } }),
+      ],
+    });
+    await expect(run({ maxReconnects: 1 })).rejects.toThrow(
+      "Inconsistent stream.finalSeq for run run-1: final seq 2 is behind received seq 3",
+    );
+
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2), event(3)] })],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 3 } } }),
+      ],
+    });
+    await expect(run({ maxReconnects: 1 })).rejects.toThrow(
+      "Inconsistent stream.finalSeq for run run-1: received non-terminal event at final seq 3",
+    );
+  });
+
+  it("errors when catch-up delivers a non-terminal event at finalSeq or an early terminal event", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [
+        json({ events: [event(2), event(3), event(4)] }),
+        json({ events: [event(5, "progress")] }),
+      ],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+      ],
+    });
+    const items1: StreamEvent[] = [];
+    await expect(run({ maxReconnects: 1 }, items1)).rejects.toThrow(
+      "Inconsistent stream event for run run-1: received non-terminal progress at seq 5 at or beyond final seq 5",
+    );
+    expect(seqs(items1)).toEqual([1, 2, 3, 4]);
+
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [
+        json({ events: [event(2)] }),
+        json({ events: [event(3, "end")] }),
+      ],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+      ],
+    });
+    const items2: StreamEvent[] = [];
+    await expect(run({ maxReconnects: 1 }, items2)).rejects.toThrow(
+      "Inconsistent terminal event for run run-1: received end at seq 3, expected final seq 5",
+    );
+    expect(seqs(items2)).toEqual([1, 2]);
+  });
+
+  it("errors when status reports an unsafe integer stream.finalSeq", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [none],
+      [STATUS]: [
+        json({
+          pipelineRun: {
+            runId: "run-1",
+            status: "finished",
+            stream: { finalSeq: Number.MAX_SAFE_INTEGER + 1 },
+          },
+        }),
+      ],
+    });
+    await expect(run({ maxReconnects: 1 })).rejects.toThrow(
+      "The server answered with an invalid stream.finalSeq for run run-1",
+    );
+  });
+
+  it("does not swallow onSeq errors during the optional final events look-up", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [
+        json({ events: [event(2), event(3), event(4)] }),
+        json({ events: [event(5, "end")] }),
+      ],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+      ],
+    });
+    const seen: number[] = [];
+    await expect(
+      run({
+        maxReconnects: 1,
+        onSeq: (seq) => {
+          seen.push(seq);
+          if (seq === 5) throw new Error("onSeq failed");
+        },
+      }),
+    ).rejects.toThrow("onSeq failed");
+    expect(seen).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("aborts immediately when bearer token acquisition hangs during recovery GET look-ups", async () => {
+    let markTokenRequested!: () => void;
+    const tokenRequested = new Promise<void>((resolve) => {
+      markTokenRequested = resolve;
+    });
+    const authClient = bearer(() => {
+      markTokenRequested();
+      return new Promise<string>(() => {});
+    });
+    const controller = new AbortController();
+    const pending = authClient.getPipelineRunEvents("run-1", { signal: controller.signal });
+    await tokenRequested;
+    controller.abort(reason);
+    await expect(pending).rejects.toBe(reason);
+    expect(requests).toEqual([]);
   });
 
   it("gives up at once without a run id", async () => {
