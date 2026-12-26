@@ -943,6 +943,15 @@ export class KitchenClient {
     ) {
       throw new Error("The server answered without a usable pipeline run status");
     }
+    if (
+      response.pipelineRun.runId !== undefined &&
+      response.pipelineRun.runId !== null &&
+      response.pipelineRun.runId !== runId
+    ) {
+      throw new Error(
+        `Mismatched pipeline run status for run ${runId}: received status for run ${String(response.pipelineRun.runId)}`,
+      );
+    }
     return response.pipelineRun;
   }
 
@@ -966,6 +975,15 @@ export class KitchenClient {
       !Array.isArray(response.events)
     ) {
       throw new Error("The server answered without a usable events list");
+    }
+    if (
+      response.runId !== undefined &&
+      response.runId !== null &&
+      response.runId !== runId
+    ) {
+      throw new Error(
+        `Mismatched pipeline run events for run ${runId}: received events for run ${String(response.runId)}`,
+      );
     }
     if (response.events.some((item) => !item || typeof item !== "object" || Array.isArray(item))) {
       throw new Error("The server answered with a malformed event in the events list");
@@ -1167,7 +1185,7 @@ export class KitchenClient {
     }
 
     let runId = initialRunId;
-    let lastSeq = afterSeq;
+    let lastSeq = initialRunId ? afterSeq : 0;
     let reconnects = 0;
     let isResumedSource = Boolean(runId);
     let knownFinalSeq: number | undefined;
@@ -1177,28 +1195,30 @@ export class KitchenClient {
       : this.stream(streamParams);
 
     const remember = (event: StreamEvent) => {
-      if (event.runId && event.runId !== runId) {
+      const eventRunId = event.runId;
+      const eventSeq = event.seq;
+      if (eventRunId && eventRunId !== runId) {
         if (onRunId) {
           try {
-            onRunId(event.runId);
+            onRunId(eventRunId);
           } catch (error) {
             throw new CallerCallbackError(error);
           }
         }
         signal?.throwIfAborted();
-        runId = event.runId;
+        runId = eventRunId;
       }
 
-      if (typeof event.seq === "number" && event.seq > lastSeq) {
+      if (typeof eventSeq === "number" && eventSeq > lastSeq) {
         if (onSeq) {
           try {
-            onSeq(event.seq, event);
+            onSeq(eventSeq, event);
           } catch (error) {
             throw new CallerCallbackError(error);
           }
         }
         signal?.throwIfAborted();
-        lastSeq = event.seq;
+        lastSeq = eventSeq;
       }
     };
 

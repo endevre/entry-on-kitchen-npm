@@ -995,6 +995,49 @@ describe("streamResumable after a stream that stopped early", () => {
     expect(seqs(itemsSse)).toEqual([1, 2]);
   });
 
+  it("snapshots seq and runId before invoking onSeq so callback mutations cannot corrupt cursor", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2), event(3, "end")] })],
+    });
+    const items = await run({
+      onSeq: (_seq, item) => {
+        item.seq = 999;
+        item.runId = "mutated-run";
+      },
+    });
+    expect(items).toHaveLength(3);
+    expect(requests).toEqual([STREAM, events(1)]);
+  });
+
+  it("ignores afterSeq on a fresh run without runId so initial events are not dropped", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1), event(2), event(3, "end"))],
+    });
+    const items = await run({ afterSeq: 3 });
+    expect(seqs(items)).toEqual([1, 2, 3]);
+    expect(requests).toEqual([STREAM]);
+  });
+
+  it("rejects REST status and events envelopes carrying a mismatched runId", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ runId: "other-run", events: [] })],
+    });
+    await expect(run({ maxReconnects: 1 })).rejects.toThrow(
+      "Mismatched pipeline run events for run run-1: received events for run other-run",
+    );
+
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [none],
+      [STATUS]: [json({ pipelineRun: { runId: "other-run", status: "finished" } })],
+    });
+    await expect(run({ maxReconnects: 1 })).rejects.toThrow(
+      "Mismatched pipeline run status for run run-1: received status for run other-run",
+    );
+  });
+
   it("gives up at once without a run id", async () => {
     script({ [PATHS.stream]: [finish({ type: "start", time: 0, data: {} })] });
     await expect(run()).rejects.toThrow("before a runId was emitted");
