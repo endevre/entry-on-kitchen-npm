@@ -64,6 +64,9 @@ still holds a character a header cannot carry raises `KitchenAuthorizationError`
 before the request is sent. A second authorization failure is
 returned to the caller without retrying again.
 
+No request that carries a code or token follows a redirect: the call rejects with
+an error that says so.
+
 ### Methods
 
 #### `sync(params)`
@@ -80,11 +83,18 @@ Execute a recipe synchronously and wait for the complete result.
 - `apiKeyOverride` (object, optional): Override API keys for external services
 - `signal` (`AbortSignal`, optional): Stop waiting; the call rejects with the signal's reason
 
+With any of the four overrides, a `body` that is neither an object (not an
+array) nor `null` or `undefined`, given as it is or as JSON text, throws before
+anything is sent.
+
 **Returns:** `Promise<KitchenResponse>`
 
 An answer that is empty or not JSON, such as a gateway's error page, gives
 `{ status: "error", error, _statusCode }`, also with status 200. So does an error
 status whose JSON is not an object.
+
+`runWithTools` does not run the tools asked for in the last round that
+`maxToolIterations` allows, since no request would carry their results.
 
 ```typescript
 const result = await client.sync({
@@ -149,6 +159,7 @@ Execute a recipe with real-time streaming. Yields events as they arrive.
 - `"info"`: Informational messages
 - `"end"`: Final event of a run, successful or not
 - `"error"`: The run failed
+- `"cancel"`: The run was cancelled
 
 A run failed when the event's `type` is `"error"`, or it is an `"end"` whose
 `statusCode` is not 200. The reason is `data.error`; if `data` is plain text or

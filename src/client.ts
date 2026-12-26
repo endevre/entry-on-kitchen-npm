@@ -311,7 +311,7 @@ export class KitchenClient {
 
     // Check if entryPoint is already a full URL
     if (this.entryPoint.startsWith("http://") || this.entryPoint.startsWith("https://")) {
-      return this.entryPoint;
+      return this.entryPoint.replace(/\/+$/, "");
     }
 
     // Otherwise, treat it as a stage/subdomain name
@@ -330,7 +330,7 @@ export class KitchenClient {
       } else if (url.hostname.endsWith(".entry.on.kitchen")) {
         url.hostname = url.hostname.replace(".entry.on.kitchen", ".api.on.kitchen");
       }
-      return url.toString().replace(/\/$/, "");
+      return url.toString().replace(/\/+$/, "");
     }
 
     return `https://${this.entryPoint}.api.on.kitchen`;
@@ -445,6 +445,17 @@ export class KitchenClient {
     thinkingOverride?: ThinkingLevel,
   ): string {
     let bodyObj = typeof body === "string" ? JSON.parse(body) : body;
+    const normalizedThinking = normalizeThinkingOverride(thinkingOverride);
+    const hasApiKeyOverride = apiKeyOverride && Object.keys(apiKeyOverride).length > 0;
+
+    // Spreading anything else would send other data than the caller gave.
+    if (
+      (useKitchenBilling || llmOverride || normalizedThinking || hasApiKeyOverride) &&
+      bodyObj != null &&
+      (typeof bodyObj !== "object" || Array.isArray(bodyObj))
+    ) {
+      throw new Error("The body must be an object to take an override, not a list, a text or a number");
+    }
 
     // Add KITCHEN_BILLING_OVERRIDE if specified
     if (useKitchenBilling) {
@@ -474,7 +485,6 @@ export class KitchenClient {
     }
 
     // Add KITCHEN_THINKING_OVERRIDE if thinkingOverride is specified
-    const normalizedThinking = normalizeThinkingOverride(thinkingOverride);
     if (normalizedThinking) {
       bodyObj = {
         ...((bodyObj as Record<string, unknown>) || {}),
@@ -483,7 +493,7 @@ export class KitchenClient {
     }
 
     // Add KITCHEN_APIKEYS_OVERRIDE if apiKeyOverride is specified
-    if (apiKeyOverride && Object.keys(apiKeyOverride).length > 0) {
+    if (hasApiKeyOverride) {
       bodyObj = {
         ...((bodyObj as Record<string, unknown>) || {}),
         KITCHEN_APIKEYS_OVERRIDE: apiKeyOverride,
@@ -491,6 +501,23 @@ export class KitchenClient {
     }
 
     return JSON.stringify(bodyObj);
+  }
+
+  /** fetch() for a request that carries a code or token: a redirect is an error. */
+  private async fetchWithCredentials(url: string, init: RequestInit): Promise<Response> {
+    // Not "error", which Cloudflare Workers refuse before they send anything.
+    const response = await fetch(url, { ...init, redirect: "manual" });
+    // A browser hides a redirect it did not follow behind the status 0.
+    const redirected = response.type === "opaqueredirect" ||
+      (response.status >= 300 && response.status < 400);
+    if (!redirected) return response;
+
+    // Frees the connection. Not waited for: a body may never answer the cancel.
+    response.body?.cancel().catch(() => {});
+    const status = response.status ? ` (status ${response.status})` : "";
+    throw new Error(
+      `The server answered with a redirect${status}, which is not followed because the request carries credentials`,
+    );
   }
 
   /**
@@ -504,7 +531,7 @@ export class KitchenClient {
   ): Promise<HttpResponse & { isJson: boolean }> {
     let forceRefresh = false;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const response = await fetch(url, {
+      const response = await this.fetchWithCredentials(url, {
         method: "POST",
         headers: await this.getHeaders(customHeaders, forceRefresh, signal),
         body,
@@ -584,7 +611,7 @@ export class KitchenClient {
     let forceRefresh = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       signal?.throwIfAborted();
-      const response = await fetch(url, {
+      const response = await this.fetchWithCredentials(url, {
         method: "GET",
         headers: await this.getHeaders(undefined, forceRefresh, signal),
         ...(signal ? { signal } : {}),
@@ -813,6 +840,8 @@ export class KitchenClient {
       if (!request) {
         return response;
       }
+      // No request would carry the results of the last round.
+      if (iteration + 1 >= maxToolIterations) break;
 
       const toolResults: LLMToolResult[] = [];
       for (const toolCall of request.tool_calls) {
@@ -820,7 +849,11 @@ export class KitchenClient {
           await untilAborted(signal, () => onToolCall(toolCall));
         }
 
-        const handler = handlers[toolCall.name];
+        // What every object inherits, such as toString, is nobody's handler.
+        const inherited =
+          !Object.prototype.hasOwnProperty.call(handlers, toolCall.name) &&
+          Object.prototype.hasOwnProperty.call(Object.prototype, toolCall.name);
+        const handler = inherited ? undefined : handlers[toolCall.name];
         let toolResult: LLMToolResult;
         if (!handler) {
           toolResult = createToolError({
@@ -834,6 +867,8 @@ export class KitchenClient {
             const output = await untilAborted(signal, () =>
               handler(toolCall.arguments || {}, toolCall),
             );
+            // Fails here, as this call's error, for a result that cannot be sent.
+            JSON.stringify(output);
             toolResult = createToolResult({
               toolCallId: toolCall.id,
               name: toolCall.name,
@@ -919,7 +954,7 @@ export class KitchenClient {
     params.set("after", String(options.after || 0));
     let forceRefresh = false;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const response = await fetch(`${this.getBaseUrl()}/resumestream/${runId}?${params.toString()}`, {
+      const response = await this.fetchWithCredentials(`${this.getBaseUrl()}/resumestream/${runId}?${params.toString()}`, {
         method: "GET",
         headers: await this.getHeaders(undefined, forceRefresh, options.signal),
         ...(options.signal ? { signal: options.signal } : {}),
@@ -1012,7 +1047,7 @@ export class KitchenClient {
   }
 
   private isTerminalStreamEvent(event: StreamEvent): boolean {
-    return event.type === "end" || event.type === "error";
+    return event.type === "end" || event.type === "error" || event.type === "cancel";
   }
 
   private buildTerminalEventFromRunStatus(
@@ -1270,7 +1305,7 @@ export class KitchenClient {
 
     let forceRefresh = false;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const response = await fetch(url, {
+      const response = await this.fetchWithCredentials(url, {
         method: "POST",
         headers: await this.getHeaders(requestHeaders, forceRefresh, signal),
         body: stringifiedBody,

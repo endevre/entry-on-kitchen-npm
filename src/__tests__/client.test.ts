@@ -8,7 +8,7 @@ import {
   withToolResults,
   withTools,
 } from "../tools";
-import type { DeltaOperation, StreamEvent } from "../types";
+import type { DeltaOperation, StreamEvent, ToolHandler, ToolHandlerMap } from "../types";
 
 // Mock fetch globally
 const mockFetch = vi.fn();
@@ -100,6 +100,7 @@ describe("KitchenClient", () => {
             "X-Entry-Auth-Code": "test-auth-code",
           },
           body: '{"message":"Hello!"}',
+          redirect: "manual",
         },
       );
 
@@ -1646,5 +1647,168 @@ describe("KitchenClient", () => {
         ).toThrow(TypeError);
       }
     });
+  });
+});
+
+const params = { recipeId: "recipe", entryId: "entry", body: {} };
+
+const madeUpClient = (entryPoint?: string) =>
+  new KitchenClient({ authorization: { kind: "entry_code", code: "made-up-code" }, entryPoint });
+
+const answer = (body: unknown) => ({
+  ok: true,
+  status: 200,
+  statusText: "OK",
+  headers: new Headers(),
+  text: async () => JSON.stringify(body),
+});
+
+const toolRequest = (name: string) => ({
+  status: "requires_tool_outputs",
+  tool_calls: [{ id: "1", name, arguments: {} }],
+  continuation: {},
+});
+
+describe("runWithTools in the last round it is allowed", () => {
+  it.each([1, 3])("runs no tools, with %i rounds", async (maxToolIterations) => {
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async () => answer(toolRequest("t")));
+    const handler = vi.fn();
+    const onToolCall = vi.fn();
+    const onToolResult = vi.fn();
+
+    const result = await madeUpClient().runWithTools({
+      ...params,
+      tools: [],
+      handlers: { t: handler },
+      onToolCall,
+      onToolResult,
+      maxToolIterations,
+    });
+
+    expect(result.error).toBe(`Maximum tool iterations reached (${maxToolIterations})`);
+    expect(mockFetch).toHaveBeenCalledTimes(maxToolIterations);
+    for (const spy of [handler, onToolCall, onToolResult]) {
+      expect(spy).toHaveBeenCalledTimes(maxToolIterations - 1);
+    }
+  });
+});
+
+describe("an override with a body that is not an object", () => {
+  const overrides = {
+    useKitchenBilling: { useKitchenBilling: true },
+    llmOverride: { llmOverride: "made-up-model" },
+    thinkingOverride: { thinkingOverride: "low" as const },
+    apiKeyOverride: { apiKeyOverride: { service: { key: "made-up-key" } } },
+  };
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async () => answer({ status: "finished" }));
+  });
+
+  describe.each(Object.entries(overrides))("%s", (_name, override) => {
+    it.each([[[1, 2]], ['"text"'], ["[1]"], [7], [true]])("refuses %j", async (body) => {
+      const given = { ...params, ...override, body };
+      await expect(madeUpClient().sync(given)).rejects.toThrow("The body must be an object");
+      await expect(madeUpClient().stream(given)[Symbol.asyncIterator]().next()).rejects.toThrow(
+        "The body must be an object",
+      );
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it.each([[null], ["null"], [undefined]])("goes on with %j", async (body) => {
+      await madeUpClient().sync({ ...params, ...override, body });
+      expect(Object.keys(JSON.parse(mockFetch.mock.calls[0][1].body))).toHaveLength(1);
+    });
+  });
+
+  it("is sent as it is without an override", async () => {
+    await madeUpClient().sync({ ...params, body: [1, 2], apiKeyOverride: {} });
+    expect(mockFetch.mock.calls[0][1].body).toBe("[1,2]");
+  });
+});
+
+describe("runWithTools and a tool without a handler of its own", () => {
+  const sentResult = async (name: string, handlers: ToolHandlerMap) => {
+    mockFetch.mockReset();
+    mockFetch
+      .mockResolvedValueOnce(answer(toolRequest(name)))
+      .mockResolvedValueOnce(answer({ status: "finished" }));
+    await madeUpClient().runWithTools({ ...params, tools: [], handlers });
+    return JSON.parse(mockFetch.mock.calls[1][1].body).tool_results[0];
+  };
+
+  it.each(["constructor", "toString", "valueOf", "__proto__"])(
+    "reports HANDLER_NOT_FOUND for %s",
+    async (name) => {
+      const result = await sentResult(name, {});
+      expect(result.error.code).toBe("HANDLER_NOT_FOUND");
+    },
+  );
+
+  it("finds a method of a class instance", async () => {
+    class Handlers {
+      [name: string]: ToolHandler;
+    }
+    Handlers.prototype.t = () => "from the class";
+
+    await expect(sentResult("t", new Handlers())).resolves.toMatchObject({
+      status: "success",
+      output: "from the class",
+    });
+  });
+
+  it("runs an own handler named toString", async () => {
+    await expect(sentResult("toString", { toString: () => "own" })).resolves.toMatchObject({
+      status: "success",
+      output: "own",
+    });
+  });
+});
+
+describe("runWithTools and a result that cannot be sent as JSON", () => {
+  const cycle: { self?: unknown } = {};
+  cycle.self = cycle;
+
+  const sentResult = async (output: unknown) => {
+    mockFetch.mockReset();
+    mockFetch
+      .mockResolvedValueOnce(answer(toolRequest("t")))
+      .mockResolvedValueOnce(answer({ status: "finished" }));
+    const response = await madeUpClient().runWithTools({
+      ...params,
+      tools: [],
+      handlers: { t: () => output },
+    });
+    expect(response).toEqual({ status: "finished" });
+    return JSON.parse(mockFetch.mock.calls[1][1].body).tool_results[0];
+  };
+
+  it.each([["a BigInt", 1n], ["a cycle", cycle]])("is a tool error for %s", async (_name, output) => {
+    await expect(sentResult(output)).resolves.toMatchObject({
+      status: "error",
+      error: { code: "HANDLER_ERROR" },
+    });
+  });
+
+  it("leaves undefined allowed", async () => {
+    await expect(sentResult(undefined)).resolves.toMatchObject({ status: "success" });
+  });
+});
+
+describe("a full address with slashes at its end", () => {
+  it.each(["/", "///"])("drops %s", async (slashes) => {
+    mockFetch.mockReset();
+    mockFetch.mockImplementation(async () => answer({ pipelineRun: {} }));
+    const slashed = madeUpClient(`http://127.0.0.1:1${slashes}`);
+
+    await slashed.sync(params);
+    await slashed.getPipelineRun("run-1");
+
+    expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([
+      "http://127.0.0.1:1/recipe/entry/sync",
+      "http://127.0.0.1:1/pipelineruns/run-1",
+    ]);
   });
 });
