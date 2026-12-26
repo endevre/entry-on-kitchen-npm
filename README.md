@@ -147,9 +147,17 @@ Execute a recipe with real-time streaming. Yields events as they arrive.
 - `"result"`: Output data from blocks
 - `"delta"`: Incremental content updates (for streaming LLM responses)
 - `"info"`: Informational messages
-- `"end"`: Final result (marks completion)
+- `"end"`: Final event of a run, successful or not
+- `"error"`: The run failed
+
+A run failed when the event's `type` is `"error"`, or it is an `"end"` whose
+`statusCode` is not 200. The reason is `data.error`; if `data` is plain text or
+has no `error` field, show `data` itself. Such an event is always the last one.
+An HTTP error status instead of a stream throws before any event.
 
 ```typescript
+import type { ProgressData } from "@endevre/entry-on-kitchen";
+
 const controller = new AbortController();
 
 for await (const event of client.stream({
@@ -158,14 +166,17 @@ for await (const event of client.stream({
   body: { message: "Tell me a joke" },
   signal: controller.signal,
 })) {
-  const { type, data, socket } = event;
+  const { type, data, socket, statusCode } = event;
 
   if (type === "progress") {
-    console.log(`Progress: ${data.blockPosition}/${data.blocksToExitBlock}`);
+    const progress = data as ProgressData;
+    console.log(`Progress: ${progress.blockPosition}/${progress.blocksToExitBlock}`);
   } else if (type === "result") {
     console.log(`Result from ${socket}:`, data);
   } else if (type === "delta") {
     console.log(`Delta update for ${socket}:`, data);
+  } else if (type === "error" || (type === "end" && statusCode !== 200)) {
+    console.error("Failed:", (data as { error?: unknown } | null)?.error || data);
   } else if (type === "end") {
     console.log("Complete!", data);
   }
@@ -326,10 +337,9 @@ try {
   // Check for error response
   if (result.status === "error" || (result._statusCode && result._statusCode !== 200)) {
     console.error("Request failed:", result.error);
-    return;
+  } else {
+    console.log("Success:", result.result);
   }
-
-  console.log("Success:", result.result);
 } catch (error) {
   console.error("Unexpected error:", error);
 }

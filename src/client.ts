@@ -83,7 +83,7 @@ function normalizeThinkingOverride(value: ThinkingLevel | undefined): ThinkingLe
  * ```ts
  * const text = "Hello";
  * const ops: DeltaOperation[] = [["i", 5, " World"]];
- * KitchenClient.applyDelta(text, ops); // "Hello World"
+ * applyDelta(text, ops); // "Hello World"
  * ```
  */
 export function applyDelta(original: string, delta: DeltaOperation[]): string {
@@ -1182,31 +1182,6 @@ export class KitchenClient {
     }
   }
 
-  /**
-   * Execute a recipe with streaming responses
-   *
-   * Yields events as they arrive from the server.
-   *
-   * @param params - Stream execution parameters
-   * @returns Async iterable of stream events
-   *
-   * @example
-   * ```ts
-   * for await (const event of client.stream({
-   *   recipeId: "abc123",
-   *   entryId: "def456",
-   *   body: { message: "Hello!" }
-   * })) {
-   *   if (event.type === "progress") {
-   *     console.log("Progress:", event.data);
-   *   } else if (event.type === "result") {
-   *     console.log("Result:", event.data);
-   *   } else if (event.type === "end") {
-   *     console.log("Complete!");
-   *   }
-   * }
-   * ```
-   */
   private async *readRecipeStream(
     response: Response,
     signal?: AbortSignal,
@@ -1242,6 +1217,33 @@ export class KitchenClient {
     }
   }
 
+  /**
+   * Execute a recipe with streaming responses
+   *
+   * Yields events as they arrive from the server.
+   *
+   * @param params - Stream execution parameters
+   * @returns Async iterable of stream events
+   *
+   * @example
+   * ```ts
+   * for await (const event of client.stream({
+   *   recipeId: "abc123",
+   *   entryId: "def456",
+   *   body: { message: "Hello!" }
+   * })) {
+   *   if (event.type === "progress") {
+   *     console.log("Progress:", event.data);
+   *   } else if (event.type === "result") {
+   *     console.log("Result:", event.data);
+   *   } else if (event.type === "error" || (event.type === "end" && event.statusCode !== 200)) {
+   *     console.error("Failed:", (event.data as { error?: unknown } | null)?.error || event.data);
+   *   } else if (event.type === "end") {
+   *     console.log("Complete!");
+   *   }
+   * }
+   * ```
+   */
   async *stream(params: StreamParams): AsyncIterable<StreamEvent> {
     const {
       recipeId,
