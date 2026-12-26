@@ -29,6 +29,7 @@ type HeadersObject = Record<string, string>;
 
 const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "low", "medium", "high", "xhigh", "max"]);
 const AUTHORIZATION_EXPIRED_MESSAGE = "Authorization expired or invalid";
+const MAX_RECOVERY_EVENT_PAGES = 1000;
 
 /** A safe error raised when a bearer provider cannot supply a usable token. */
 export class KitchenAuthorizationError extends Error {
@@ -42,6 +43,14 @@ export class KitchenAuthorizationError extends Error {
 
 /** Not worth a retry: asking again is not a fix for a malformed credential. */
 class MalformedCredentialError extends KitchenAuthorizationError {}
+
+/** Not worth a retry: events that are no longer available cannot be fetched again. */
+class UnrecoverableStreamGapError extends Error {}
+
+/** Carries a caller callback exception out of the reconnect loop without retrying it. */
+class CallerCallbackError {
+  constructor(readonly cause: unknown) {}
+}
 
 /**
  * Trims a credential, or refuses one that cannot be sent. The error from fetch
@@ -350,13 +359,22 @@ export class KitchenClient {
       return { "X-Entry-Auth-Code": toHeaderValue(this.authorization.code, "entry code") };
     }
 
+    const authorization = this.authorization;
     let token: string;
     try {
-      token = await this.authorization.getToken(
-        signal ? { forceRefresh, signal } : { forceRefresh },
+      token = await untilAborted(signal, () =>
+        authorization.getToken(signal ? { forceRefresh, signal } : { forceRefresh }),
       );
-    } catch {
+    } catch (error) {
       signal?.throwIfAborted();
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "name" in error &&
+        (error as { name?: unknown }).name === "AbortError"
+      ) {
+        throw new DOMException("The operation was aborted", "AbortError");
+      }
       throw new KitchenAuthorizationError();
     }
 
@@ -616,9 +634,14 @@ export class KitchenClient {
         headers: await this.getHeaders(undefined, forceRefresh, signal),
         ...(signal ? { signal } : {}),
       });
-      const { data } = await this.parseResponse(response);
+      const { data, isJson } = await this.parseResponse(response);
       signal?.throwIfAborted();
       if (response.ok) {
+        if (!isJson) {
+          throw new Error(
+            `The server answered with status ${response.status} but without a usable JSON answer`,
+          );
+        }
         return data as T;
       }
 
@@ -910,6 +933,25 @@ export class KitchenClient {
       runId,
       options.signal,
     );
+    if (
+      !response ||
+      typeof response !== "object" ||
+      Array.isArray(response) ||
+      !response.pipelineRun ||
+      typeof response.pipelineRun !== "object" ||
+      Array.isArray(response.pipelineRun)
+    ) {
+      throw new Error("The server answered without a usable pipeline run status");
+    }
+    if (
+      response.pipelineRun.runId !== undefined &&
+      response.pipelineRun.runId !== null &&
+      response.pipelineRun.runId !== runId
+    ) {
+      throw new Error(
+        `Mismatched pipeline run status for run ${runId}: received status for run ${String(response.pipelineRun.runId)}`,
+      );
+    }
     return response.pipelineRun;
   }
 
@@ -921,11 +963,32 @@ export class KitchenClient {
     if (options.after !== undefined) params.set("after", String(options.after));
     if (options.limit !== undefined) params.set("limit", String(options.limit));
     const query = params.toString();
-    return await this.fetchJson<PipelineRunEventsResponse>(
+    const response = await this.fetchJson<PipelineRunEventsResponse>(
       `${this.getApiBaseUrl()}/pipelineruns/${runId}/events${query ? `?${query}` : ""}`,
       runId,
       options.signal,
     );
+    if (
+      !response ||
+      typeof response !== "object" ||
+      Array.isArray(response) ||
+      !Array.isArray(response.events)
+    ) {
+      throw new Error("The server answered without a usable events list");
+    }
+    if (
+      response.runId !== undefined &&
+      response.runId !== null &&
+      response.runId !== runId
+    ) {
+      throw new Error(
+        `Mismatched pipeline run events for run ${runId}: received events for run ${String(response.runId)}`,
+      );
+    }
+    if (response.events.some((item) => !item || typeof item !== "object" || Array.isArray(item))) {
+      throw new Error("The server answered with a malformed event in the events list");
+    }
+    return response;
   }
 
   async fetchPipelineRunFinalPayload(
@@ -1057,10 +1120,18 @@ export class KitchenClient {
     lastSeq: number,
   ): StreamEvent {
     const terminalType = status.status === "finished" ? "end" : "error";
+    const nextSeq = lastSeq + 1;
     const finalSeq =
-      typeof status.stream?.finalSeq === "number"
+      typeof status.stream?.finalSeq === "number" &&
+      Number.isSafeInteger(status.stream.finalSeq) &&
+      status.stream.finalSeq >= 1
         ? status.stream.finalSeq
-        : lastSeq + 1;
+        : nextSeq;
+    if (!Number.isSafeInteger(finalSeq) || finalSeq < 1) {
+      throw new Error(
+        `Stream sequence overflow for run ${runId}: cannot synthesize seq after ${lastSeq}`,
+      );
+    }
 
     return {
       runId,
@@ -1109,50 +1180,250 @@ export class KitchenClient {
     } = params;
     const signal = streamParams.signal;
     signal?.throwIfAborted();
+    if (typeof afterSeq !== "number" || !Number.isSafeInteger(afterSeq) || afterSeq < 0) {
+      throw new Error("Invalid afterSeq: expected a non-negative safe integer");
+    }
 
     let runId = initialRunId;
-    let lastSeq = afterSeq;
+    let lastSeq = initialRunId ? afterSeq : 0;
     let reconnects = 0;
+    let isResumedSource = Boolean(runId);
+    let knownFinalSeq: number | undefined;
     // Null while the missed events are still to be looked up.
     let source: AsyncIterable<StreamEvent> | null = runId
       ? this.resumePipelineRunStream(runId, { after: lastSeq, signal })
       : this.stream(streamParams);
 
     const remember = (event: StreamEvent) => {
-      if (event.runId && event.runId !== runId) {
-        runId = event.runId;
-        onRunId?.(runId);
+      const eventRunId = event.runId;
+      const eventSeq = event.seq;
+      if (eventRunId && eventRunId !== runId) {
+        if (onRunId) {
+          try {
+            onRunId(eventRunId);
+          } catch (error) {
+            throw new CallerCallbackError(error);
+          }
+        }
+        signal?.throwIfAborted();
+        runId = eventRunId;
       }
 
-      if (typeof event.seq === "number" && event.seq > lastSeq) {
-        lastSeq = event.seq;
-        onSeq?.(lastSeq, event);
+      if (typeof eventSeq === "number" && eventSeq > lastSeq) {
+        if (onSeq) {
+          try {
+            onSeq(eventSeq, event);
+          } catch (error) {
+            throw new CallerCallbackError(error);
+          }
+        }
+        signal?.throwIfAborted();
+        lastSeq = eventSeq;
       }
     };
+
+    const nextExpectedSeq = (cursor: number, activeRunId?: string): number => {
+      const next = cursor + 1;
+      if (!Number.isSafeInteger(next)) {
+        throw new Error(
+          `Stream sequence overflow${activeRunId ? ` for run ${activeRunId}` : ""}: cannot advance past seq ${cursor}`,
+        );
+      }
+      return next;
+    };
+
+    const recordFinalSeq = (rawFinalSeq: unknown, activeRunId: string): number | undefined => {
+      if (rawFinalSeq === undefined || rawFinalSeq === null) {
+        if (knownFinalSeq !== undefined) {
+          throw new Error(
+            `Inconsistent stream.finalSeq for run ${activeRunId}: final seq ${knownFinalSeq} disappeared on retry`,
+          );
+        }
+        return undefined;
+      }
+      if (
+        typeof rawFinalSeq !== "number" ||
+        !Number.isSafeInteger(rawFinalSeq) ||
+        rawFinalSeq < 1
+      ) {
+        throw new Error(
+          `The server answered with an invalid stream.finalSeq for run ${activeRunId}`,
+        );
+      }
+      if (knownFinalSeq !== undefined && rawFinalSeq !== knownFinalSeq) {
+        throw new Error(
+          `Inconsistent stream.finalSeq for run ${activeRunId}: expected final seq ${knownFinalSeq}, received ${rawFinalSeq}`,
+        );
+      }
+      knownFinalSeq = rawFinalSeq;
+      return knownFinalSeq;
+    };
+
+    const assertFinalSeqBounds = (
+      event: StreamEvent,
+      seq: number,
+      boundFinalSeq: number | undefined,
+      activeRunId?: string,
+    ): void => {
+      if (boundFinalSeq === undefined) return;
+      const isTerminal = this.isTerminalStreamEvent(event);
+      const runLabel = activeRunId ? ` for run ${activeRunId}` : "";
+      if (isTerminal && seq !== boundFinalSeq) {
+        throw new Error(
+          `Inconsistent terminal event${runLabel}: received ${event.type} at seq ${seq}, expected final seq ${boundFinalSeq}`,
+        );
+      }
+      if (!isTerminal && seq >= boundFinalSeq) {
+        throw new Error(
+          `Inconsistent stream event${runLabel}: received non-terminal ${event.type} at seq ${seq} at or beyond final seq ${boundFinalSeq}`,
+        );
+      }
+    };
+
+    const isAbortError = (error: unknown): boolean =>
+      Boolean(signal?.aborted) ||
+      (typeof error === "object" &&
+        error !== null &&
+        "name" in error &&
+        (error as { name?: unknown }).name === "AbortError");
 
     const yieldMissedEventsAndMaybeTerminal = async function* (
       self: KitchenClient,
       activeRunId: string,
     ): AsyncIterable<{ event: StreamEvent; terminal: boolean }> {
-      signal?.throwIfAborted();
-      const eventSnapshot = await self.getPipelineRunEvents(activeRunId, { after: lastSeq, signal });
-      signal?.throwIfAborted();
-      for (const rawEvent of eventSnapshot.events || []) {
-        signal?.throwIfAborted();
-        const event = await self.hydrateTerminalEvent(rawEvent, signal);
-        signal?.throwIfAborted();
-        remember(event);
-        yield { event, terminal: self.isTerminalStreamEvent(event) };
+      const yieldSnapshotEvents = async function* (
+        eventSnapshot: PipelineRunEventsResponse,
+        boundFinalSeq?: number,
+      ): AsyncIterable<{ event: StreamEvent; terminal: boolean }> {
+        for (const rawEvent of eventSnapshot.events) {
+          signal?.throwIfAborted();
+          if (
+            rawEvent.runId !== undefined &&
+            rawEvent.runId !== null &&
+            rawEvent.runId !== activeRunId
+          ) {
+            throw new Error(
+              `Mismatched stream event runId for run ${activeRunId}: received event for run ${String(rawEvent.runId)}`,
+            );
+          }
+          if (
+            typeof rawEvent.seq !== "number" ||
+            !Number.isSafeInteger(rawEvent.seq) ||
+            rawEvent.seq < 1
+          ) {
+            throw new Error(
+              `Malformed stream event for run ${activeRunId}: expected integer seq after seq ${lastSeq}`,
+            );
+          }
+          if (rawEvent.seq <= lastSeq) {
+            continue;
+          }
+          const expected = nextExpectedSeq(lastSeq, activeRunId);
+          if (rawEvent.seq !== expected) {
+            throw new Error(
+              `Missing stream events for run ${activeRunId}: expected seq ${expected}, received seq ${rawEvent.seq}`,
+            );
+          }
+          assertFinalSeqBounds(rawEvent, rawEvent.seq, boundFinalSeq, activeRunId);
+          const isTerminal = self.isTerminalStreamEvent(rawEvent);
+          const event = await self.hydrateTerminalEvent(rawEvent, signal);
+          signal?.throwIfAborted();
+          remember(event);
+          yield { event, terminal: isTerminal };
 
-        if (self.isTerminalStreamEvent(event)) {
-          return;
+          if (isTerminal) {
+            return;
+          }
         }
+      };
+
+      signal?.throwIfAborted();
+      const initialSnapshot = await self.getPipelineRunEvents(activeRunId, {
+        after: lastSeq,
+        signal,
+      });
+      signal?.throwIfAborted();
+      for await (const item of yieldSnapshotEvents(initialSnapshot, knownFinalSeq)) {
+        yield item;
+        if (item.terminal) return;
       }
 
       const status = await self.getPipelineRun(activeRunId, { signal });
       signal?.throwIfAborted();
+      const finalSeq = recordFinalSeq(status.stream?.finalSeq, activeRunId);
+
+      if (finalSeq !== undefined) {
+        if (finalSeq < lastSeq) {
+          throw new Error(
+            `Inconsistent stream.finalSeq for run ${activeRunId}: final seq ${finalSeq} is behind received seq ${lastSeq}`,
+          );
+        }
+        if (lastSeq > 0 && finalSeq === lastSeq) {
+          throw new Error(
+            `Inconsistent stream.finalSeq for run ${activeRunId}: received non-terminal event at final seq ${finalSeq}`,
+          );
+        }
+      }
+
       if (self.isPipelineRunActive(status.status)) {
         return;
+      }
+
+      const eventsAvailable = status.stream?.eventsAvailable !== false;
+
+      if (finalSeq !== undefined && eventsAvailable && lastSeq < finalSeq) {
+        for (let page = 0; page < MAX_RECOVERY_EVENT_PAGES && lastSeq < finalSeq; page++) {
+          const seqBefore = lastSeq;
+          const isOptionalFinalLookup = lastSeq === finalSeq - 1;
+          let eventSnapshot: PipelineRunEventsResponse;
+          if (isOptionalFinalLookup) {
+            try {
+              signal?.throwIfAborted();
+              eventSnapshot = await self.getPipelineRunEvents(activeRunId, {
+                after: lastSeq,
+                signal,
+              });
+              signal?.throwIfAborted();
+            } catch (error) {
+              if (isAbortError(error)) {
+                throw signal?.aborted ? signal.reason : error;
+              }
+              break;
+            }
+          } else {
+            signal?.throwIfAborted();
+            eventSnapshot = await self.getPipelineRunEvents(activeRunId, {
+              after: lastSeq,
+              signal,
+            });
+            signal?.throwIfAborted();
+          }
+
+          for await (const item of yieldSnapshotEvents(eventSnapshot, finalSeq)) {
+            yield item;
+            if (item.terminal) return;
+          }
+          if (lastSeq <= seqBefore) {
+            break;
+          }
+        }
+      }
+
+      if (finalSeq !== undefined) {
+        if (lastSeq < finalSeq - 1) {
+          const message =
+            `Missing stream events for run ${activeRunId}: ` +
+            `received up to seq ${lastSeq} before final seq ${finalSeq}`;
+          if (!eventsAvailable) {
+            throw new UnrecoverableStreamGapError(message);
+          }
+          throw new Error(message);
+        }
+        if (lastSeq !== finalSeq - 1) {
+          throw new Error(
+            `Inconsistent stream.finalSeq for run ${activeRunId}: received non-terminal event at or beyond final seq ${finalSeq}`,
+          );
+        }
       }
 
       const finalPayload = status.finalPayloadRef
@@ -1181,11 +1452,48 @@ export class KitchenClient {
           }
 
           await this.waitForReconnect(reconnectDelayMs, signal);
+          isResumedSource = true;
           source = this.resumePipelineRunStream(runId!, { after: lastSeq, signal });
         }
 
         for await (const rawEvent of source) {
           signal?.throwIfAborted();
+          if (
+            runId &&
+            rawEvent.runId !== undefined &&
+            rawEvent.runId !== null &&
+            rawEvent.runId !== runId
+          ) {
+            throw new Error(
+              `Mismatched stream event runId for run ${runId}: received event for run ${String(rawEvent.runId)}`,
+            );
+          }
+          const seq = rawEvent.seq;
+          if (seq === undefined) {
+            if (isResumedSource && rawEvent.type !== "start") {
+              throw new Error(
+                `Malformed stream event${runId ? ` for run ${runId}` : ""}: missing seq after seq ${lastSeq}`,
+              );
+            }
+          } else {
+            if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 1) {
+              throw new Error(
+                `Malformed stream event${runId ? ` for run ${runId}` : ""}: invalid seq ${String(seq)}`,
+              );
+            }
+            if (seq <= lastSeq) {
+              continue;
+            }
+            if (isResumedSource || lastSeq > 0) {
+              const expected = nextExpectedSeq(lastSeq, runId);
+              if (seq !== expected) {
+                throw new Error(
+                  `Missing stream events${runId ? ` for run ${runId}` : ""}: expected seq ${expected}, received seq ${seq}`,
+                );
+              }
+            }
+            assertFinalSeqBounds(rawEvent, seq, knownFinalSeq, runId);
+          }
           const event = await this.hydrateTerminalEvent(rawEvent, signal);
           signal?.throwIfAborted();
           remember(event);
@@ -1206,7 +1514,16 @@ export class KitchenClient {
       }
 
       signal?.throwIfAborted();
-      if (!runId || reconnects >= maxReconnects || failure instanceof MalformedCredentialError) {
+      if (failure instanceof CallerCallbackError) {
+        throw failure.cause;
+      }
+      if (
+        isAbortError(failure) ||
+        !runId ||
+        reconnects >= maxReconnects ||
+        failure instanceof MalformedCredentialError ||
+        failure instanceof UnrecoverableStreamGapError
+      ) {
         throw failure;
       }
 
