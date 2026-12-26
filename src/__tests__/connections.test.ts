@@ -372,3 +372,230 @@ describe("streamResumable after a stream that stopped early", () => {
     expect(requests).not.toContain(resume(1));
   });
 });
+
+// Sends the status and the body as they are, whatever they hold.
+const answer = (status: number, body: string): Reply => (response) => {
+  response.writeHead(status);
+  response.end(body);
+};
+
+const bearer = (getToken: (options: { signal?: AbortSignal }) => string | Promise<string>) =>
+  new KitchenClient({
+    authorization: { kind: "bearer", getToken },
+    entryPoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+  });
+
+const reason = new Error("gave up");
+
+describe("sync with a signal", () => {
+  const sync = (signal: AbortSignal) => client.sync({ ...params, signal });
+
+  it("sends nothing when the signal is already aborted", async () => {
+    await expect(sync(AbortSignal.abort(reason))).rejects.toBe(reason);
+    expect(requests).toEqual([]);
+  });
+
+  it.each([
+    ["before the answer", () => silent],
+    ["during the body", () => open()],
+  ])("ends on an abort %s and closes the connection", async (_name, behaviour) => {
+    reply = behaviour;
+    const controller = new AbortController();
+    const result = sync(controller.signal);
+    setTimeout(() => controller.abort(reason), 30);
+    await expect(result).rejects.toBe(reason);
+    await closed[0];
+    expect(requests).toHaveLength(1);
+  });
+
+  it.each([
+    ["never", () => new Promise<string>(() => {})],
+    ["too late", () => new Promise<string>((resolve) => setTimeout(resolve, 60, "made-up-token"))],
+  ])("ends on an abort while the token provider answers %s", async (_name, token) => {
+    let given: AbortSignal | undefined;
+    const controller = new AbortController();
+    const result = bearer(({ signal }) => {
+      given = signal;
+      return token();
+    }).sync({ ...params, signal: controller.signal });
+    setTimeout(() => controller.abort(reason), 30);
+    await expect(result).rejects.toBe(reason);
+    expect(given).toBe(controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(requests).toEqual([]);
+  });
+
+  it("is not changed by an abort after the answer", async () => {
+    reply = () => json({ status: "finished" });
+    const controller = new AbortController();
+    const result = await sync(controller.signal);
+    controller.abort(reason);
+    expect(result).toEqual({ status: "finished" });
+  });
+});
+
+describe("sync and an answer it cannot use", () => {
+  const unusable = (status: number) => ({
+    status: "error",
+    error: `The server answered with status ${status} but without a usable JSON answer`,
+    _statusCode: status,
+  });
+
+  describe.each([200, 401, 403, 500, 504])("with status %i", (status) => {
+    it.each(["<html>504</html>", "", "nope", '{"status":'])("that holds %j", async (body) => {
+      reply = () => answer(status, body);
+      await expect(client.sync(params)).resolves.toEqual(unusable(status));
+    });
+  });
+
+  it.each(['"nope"', "[1,2]", "7", "null"])("that is the JSON %s", async (body) => {
+    reply = () => answer(504, body);
+    await expect(client.sync(params)).resolves.toEqual(unusable(504));
+    reply = () => answer(200, body);
+    await expect(client.sync(params)).resolves.toEqual(JSON.parse(body));
+  });
+
+  it.each([
+    [401, "no"],
+    [403, "Authorization expired or invalid\n"],
+  ])("still retries a login refused with status %i in plain text", async (status, body) => {
+    const answers = [answer(status, body), json({ status: "finished" })];
+    reply = () => answers.shift()!;
+    const refreshes: unknown[] = [];
+    const retrying = bearer((options) => {
+      refreshes.push(options);
+      return "made-up-token";
+    });
+    await expect(retrying.sync(params)).resolves.toEqual({ status: "finished" });
+    expect(refreshes).toEqual([{ forceRefresh: false }, { forceRefresh: true }]);
+  });
+});
+
+describe("runWithTools with a signal", () => {
+  const toolRequest = json({
+    status: "requires_tool_outputs",
+    tool_calls: [
+      { id: "1", name: "first", arguments: {} },
+      { id: "2", name: "first", arguments: {} },
+    ],
+    continuation: {},
+  });
+
+  let controller: AbortController;
+  const onToolCall = vi.fn();
+  const onToolResult = vi.fn();
+  const run = (handler: () => unknown, callbacks = {}) =>
+    client.runWithTools({
+      ...params,
+      tools: [],
+      handlers: { first: handler },
+      onToolCall,
+      onToolResult,
+      signal: controller.signal,
+      ...callbacks,
+    });
+
+  beforeEach(() => {
+    controller = new AbortController();
+    onToolCall.mockReset();
+    onToolResult.mockReset();
+    reply = () => toolRequest;
+  });
+
+  const abortNow = () => {
+    controller.abort(reason);
+  };
+
+  it.each([
+    ["returns", () => abortNow()],
+    [
+      "throws",
+      () => {
+        abortNow();
+        throw new Error("handler failed");
+      },
+    ],
+    [
+      "rejects",
+      async () => {
+        abortNow();
+        throw new Error("handler failed");
+      },
+    ],
+  ])("ends on an abort in a handler that %s", async (_name, behaviour) => {
+    const handler = vi.fn(behaviour);
+    await expect(run(handler)).rejects.toBe(reason);
+    // Time for an unhandled rejection to fail the run.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(onToolCall).toHaveBeenCalledTimes(1);
+    expect(onToolResult).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(1);
+  });
+
+  it("does not wait for a running handler, whose later failure is ignored", async () => {
+    let settled = false;
+    const result = run(() => {
+      setTimeout(abortNow, 10);
+      return new Promise((_, reject) =>
+        setTimeout(() => {
+          settled = true;
+          reject(new Error("too late"));
+        }, 40),
+      );
+    });
+    await expect(result).rejects.toBe(reason);
+    expect(settled).toBe(false);
+    // Time for an unhandled rejection to fail the run.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(onToolResult).not.toHaveBeenCalled();
+  });
+
+  it("does not report the iteration limit for an abort in the last handler", async () => {
+    const quiet = { maxToolIterations: 1, onToolCall: undefined, onToolResult: undefined };
+    await expect(run(abortNow, quiet)).rejects.toBe(reason);
+  });
+
+  it.each([
+    ["returns", () => abortNow()],
+    [
+      "does not return",
+      () => {
+        setTimeout(abortNow, 10);
+        return new Promise<void>(() => {});
+      },
+    ],
+  ])("starts no handler after an abort in onToolCall, which %s", async (_name, behaviour) => {
+    const handler = vi.fn();
+    await expect(run(handler, { onToolCall: behaviour })).rejects.toBe(reason);
+    expect(handler).not.toHaveBeenCalled();
+    expect(onToolResult).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["returns", () => abortNow()],
+    [
+      "does not return",
+      () => {
+        setTimeout(abortNow, 10);
+        return new Promise<void>(() => {});
+      },
+    ],
+  ])("goes no further after an abort in onToolResult, which %s", async (_name, behaviour) => {
+    const handler = vi.fn();
+    await expect(run(handler, { onToolResult: behaviour })).rejects.toBe(reason);
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(onToolCall).toHaveBeenCalledTimes(1);
+    expect(requests).toHaveLength(1);
+  });
+
+  it("ends on an abort during the second request", async () => {
+    const answers = [toolRequest, silent];
+    reply = () => answers.shift()!;
+    const result = run(() => "done");
+    setTimeout(abortNow, 50);
+    await expect(result).rejects.toBe(reason);
+    await closed[1];
+    expect(requests).toHaveLength(2);
+  });
+});

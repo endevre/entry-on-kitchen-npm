@@ -78,8 +78,13 @@ Execute a recipe synchronously and wait for the complete result.
 - `llmOverride` (string, optional): Override the LLM model (e.g., "gpt-4", "claude-3")
 - `thinkingOverride` (string, optional): Standardized runtime thinking level: `off`, `low`, `medium`, `high`, `xhigh`, or `max`
 - `apiKeyOverride` (object, optional): Override API keys for external services
+- `signal` (`AbortSignal`, optional): Stop waiting; the call rejects with the signal's reason
 
 **Returns:** `Promise<KitchenResponse>`
+
+An answer that is empty or not JSON, such as a gateway's error page, gives
+`{ status: "error", error, _statusCode }`, also with status 200. So does an error
+status whose JSON is not an object.
 
 ```typescript
 const result = await client.sync({
@@ -92,12 +97,34 @@ const result = await client.sync({
   },
 });
 
-if (result._statusCode && result._statusCode !== 200) {
+if (result.status === "error" || (result._statusCode && result._statusCode !== 200)) {
   console.error("Error:", result.error);
 } else {
   console.log("Success:", result.result);
 }
 ```
+
+The runtime's `fetch` has a time limit of its own. On Node it gives up when no
+answer has begun after 5 minutes, so use `stream` for a recipe that may take
+longer: there the 5 minutes apply until the answer begins and then to each
+silence between two pieces, not to the whole run.
+
+To give up sooner, pass a signal (`runWithTools` takes one too):
+
+```typescript
+try {
+  const result = await client.sync({
+    recipeId: "abc123",
+    entryId: "def456",
+    body: { message: "Hello!" },
+    signal: AbortSignal.timeout(2 * 60 * 1000),
+  });
+} catch (error) {
+  // A "TimeoutError" after two minutes
+}
+```
+
+Giving up ends the waiting, not the run on the server.
 
 #### `stream(params)`
 
@@ -297,7 +324,7 @@ try {
   });
 
   // Check for error response
-  if (result._statusCode && result._statusCode !== 200) {
+  if (result.status === "error" || (result._statusCode && result._statusCode !== 200)) {
     console.error("Request failed:", result.error);
     return;
   }
