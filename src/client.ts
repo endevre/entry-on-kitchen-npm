@@ -40,6 +40,24 @@ export class KitchenAuthorizationError extends Error {
   }
 }
 
+/** Not worth a retry: asking again is not a fix for a malformed credential. */
+class MalformedCredentialError extends KitchenAuthorizationError {}
+
+/**
+ * Trims a credential, or refuses one that cannot be sent. The error from fetch
+ * quotes the whole value, so check it first.
+ */
+function toHeaderValue(credential: string, label: "entry code" | "authorization token"): string {
+  const value = credential.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+  // A header value can carry a tab, printable ASCII and the bytes 0x80 to 0xFF.
+  if (/[^\t\x20-\x7e\x80-\xff]/.test(value)) {
+    throw new MalformedCredentialError(
+      `Malformed ${label}: it contains a line break or another character that a header cannot carry`,
+    );
+  }
+  return value;
+}
+
 function normalizeThinkingOverride(value: ThinkingLevel | undefined): ThinkingLevel | undefined {
   if (value === undefined || value === null || String(value).trim() === "") {
     return undefined;
@@ -293,7 +311,7 @@ export class KitchenClient {
   ): Promise<HeadersObject> {
     signal?.throwIfAborted();
     if (this.authorization.kind === "entry_code") {
-      return { "X-Entry-Auth-Code": this.authorization.code };
+      return { "X-Entry-Auth-Code": toHeaderValue(this.authorization.code, "entry code") };
     }
 
     let token: string;
@@ -312,7 +330,7 @@ export class KitchenClient {
 
     // The provider owns the wire format. Preserve raw values and do not add a
     // Bearer prefix because some Kitchen deployments use another scheme.
-    return { Authorization: token };
+    return { Authorization: toHeaderValue(token, "authorization token") };
   }
 
   /**
@@ -1105,7 +1123,7 @@ export class KitchenClient {
         source = this.resumePipelineRunStream(runId, { after: lastSeq, signal });
       } catch (error) {
         signal?.throwIfAborted();
-        if (!runId || reconnects >= maxReconnects) {
+        if (!runId || reconnects >= maxReconnects || error instanceof MalformedCredentialError) {
           throw error;
         }
 

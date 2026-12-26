@@ -57,8 +57,11 @@ new KitchenClient(config: KitchenClientConfig)
 Bearer providers are called immediately before every authenticated request
 attempt. The provider receives `{ forceRefresh: false }` normally and
 `{ forceRefresh: true }` for one recovery attempt after an expired-token
-response. The returned string is sent unchanged in the `Authorization` header;
-the client does not add a `Bearer ` prefix. A second authorization failure is
+response. The returned string is sent in the `Authorization` header as it is,
+apart from surrounding spaces, tabs and line breaks, which are trimmed (entry
+codes too); the client does not add a `Bearer ` prefix. A code or token that
+still holds a character a header cannot carry raises `KitchenAuthorizationError`
+before the request is sent. A second authorization failure is
 returned to the caller without retrying again.
 
 ### Methods
