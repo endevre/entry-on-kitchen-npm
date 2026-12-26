@@ -488,6 +488,142 @@ describe("streamResumable after a stream that stopped early", () => {
     expect(requests).toEqual([STREAM, events(1), STATUS]);
   });
 
+  it("errors when REST replay skips a sequence number before a terminal event", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [
+        json({ events: [event(2)] }),
+        json({ events: [event(4), event(5, "end")] }),
+      ],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+      ],
+    });
+    const items: StreamEvent[] = [];
+    await expect(run({ maxReconnects: 1 }, items)).rejects.toThrow(
+      "Missing stream events for run run-1: expected seq 3, received seq 4",
+    );
+    expect(seqs(items)).toEqual([1, 2]);
+  });
+
+  it.each([
+    ["missing seq", { runId: "run-1", type: "progress", time: 2, data: {}, statusCode: 200 }],
+    ["non-integer seq", { runId: "run-1", seq: 2.5, type: "progress", time: 2, data: {}, statusCode: 200 }],
+  ])("errors when REST replay returns an event with %s", async (_name, badEvent) => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [badEvent] })],
+    });
+    const items: StreamEvent[] = [];
+    await expect(run({ maxReconnects: 1 }, items)).rejects.toThrow(
+      "Malformed stream event for run run-1: expected integer seq after seq 1",
+    );
+    expect(seqs(items)).toEqual([1]);
+  });
+
+  it("errors when resumed SSE skips sequence numbers before a terminal event", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2)] })],
+      [STATUS]: [running],
+      [PATHS.resume]: [finish(event(5, "end"))],
+    });
+    const items: StreamEvent[] = [];
+    await expect(run({ maxReconnects: 1 }, items)).rejects.toThrow(
+      "Missing stream events for run run-1: expected seq 3, received seq 5",
+    );
+    expect(seqs(items)).toEqual([1, 2]);
+  });
+
+  it("recovers via REST when resumed SSE skips sequence numbers and retries remain", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [
+        json({ events: [event(2)] }),
+        json({ events: [event(3), event(4), event(5, "end")] }),
+      ],
+      [STATUS]: [running],
+      [PATHS.resume]: [finish(event(5, "end"))],
+    });
+    const items = await run({ maxReconnects: 2 });
+    expect(seqs(items)).toEqual([1, 2, 3, 4, 5]);
+    expect(items[items.length - 1]?.type).toBe("end");
+    expect(requests).toEqual([STREAM, events(1), STATUS, resume(2), events(2)]);
+  });
+
+  it.each([
+    ["string", "5"],
+    ["negative", -1],
+    ["float", 1.5],
+    ["boolean", true],
+  ])("errors when status reports a %s stream.finalSeq", async (_name, badFinalSeq) => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [none],
+      [STATUS]: [
+        json({
+          pipelineRun: {
+            runId: "run-1",
+            status: "finished",
+            stream: { finalSeq: badFinalSeq },
+          },
+        }),
+      ],
+    });
+    const items: StreamEvent[] = [];
+    await expect(run({ maxReconnects: 1 }, items)).rejects.toThrow(
+      "The server answered with an invalid stream.finalSeq for run run-1",
+    );
+    expect(seqs(items)).toEqual([1]);
+  });
+
+  it("preserves terminal synthesis when stream.finalSeq is null", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [none],
+      [STATUS]: [
+        json({
+          pipelineRun: {
+            runId: "run-1",
+            status: "finished",
+            stream: { finalSeq: null },
+          },
+        }),
+      ],
+    });
+    const items = await run();
+    expect(seqs(items)).toEqual([1, 2]);
+    expect(items[1]?.type).toBe("end");
+  });
+
+  it("synthesizes the terminal event when the optional final events look-up fails at finalSeq - 1", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2), event(3), event(4)] }), unavailable],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+      ],
+    });
+    const items = await run({ maxReconnects: 1 });
+    expect(seqs(items)).toEqual([1, 2, 3, 4, 5]);
+    expect(items[items.length - 1]?.type).toBe("end");
+    expect(requests).toEqual([STREAM, events(1), STATUS, events(4)]);
+  });
+
+  it("propagates abort during the optional final events look-up at finalSeq - 1", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2), event(3), event(4)] }), silent],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+      ],
+    });
+    const controller = new AbortController();
+    const consuming = run({ signal: controller.signal });
+    setTimeout(() => controller.abort(new DOMException("Stopped", "AbortError")), 50);
+    await expect(consuming).rejects.toMatchObject({ name: "AbortError", message: "Stopped" });
+  });
+
   it("gives up at once without a run id", async () => {
     script({ [PATHS.stream]: [finish({ type: "start", time: 0, data: {} })] });
     await expect(run()).rejects.toThrow("before a runId was emitted");

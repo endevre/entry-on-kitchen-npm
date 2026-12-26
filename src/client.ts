@@ -1089,7 +1089,9 @@ export class KitchenClient {
   ): StreamEvent {
     const terminalType = status.status === "finished" ? "end" : "error";
     const finalSeq =
-      typeof status.stream?.finalSeq === "number" && Number.isFinite(status.stream.finalSeq)
+      typeof status.stream?.finalSeq === "number" &&
+      Number.isInteger(status.stream.finalSeq) &&
+      status.stream.finalSeq >= 0
         ? status.stream.finalSeq
         : lastSeq + 1;
 
@@ -1177,8 +1179,22 @@ export class KitchenClient {
         signal?.throwIfAborted();
         for (const rawEvent of eventSnapshot.events) {
           signal?.throwIfAborted();
-          if (typeof rawEvent.seq === "number" && rawEvent.seq <= lastSeq) {
+          if (
+            typeof rawEvent.seq !== "number" ||
+            !Number.isInteger(rawEvent.seq) ||
+            rawEvent.seq < 1
+          ) {
+            throw new Error(
+              `Malformed stream event for run ${activeRunId}: expected integer seq after seq ${lastSeq}`,
+            );
+          }
+          if (rawEvent.seq <= lastSeq) {
             continue;
+          }
+          if (lastSeq > 0 && rawEvent.seq !== lastSeq + 1) {
+            throw new Error(
+              `Missing stream events for run ${activeRunId}: expected seq ${lastSeq + 1}, received seq ${rawEvent.seq}`,
+            );
           }
           const event = await self.hydrateTerminalEvent(rawEvent, signal);
           signal?.throwIfAborted();
@@ -1202,18 +1218,36 @@ export class KitchenClient {
         return;
       }
 
-      const finalSeq =
-        typeof status.stream?.finalSeq === "number" && Number.isFinite(status.stream.finalSeq)
-          ? status.stream.finalSeq
-          : undefined;
+      const rawFinalSeq = status.stream?.finalSeq;
+      let finalSeq: number | undefined;
+      if (rawFinalSeq !== undefined && rawFinalSeq !== null) {
+        if (
+          typeof rawFinalSeq !== "number" ||
+          !Number.isInteger(rawFinalSeq) ||
+          rawFinalSeq < 0
+        ) {
+          throw new Error(
+            `The server answered with an invalid stream.finalSeq for run ${activeRunId}`,
+          );
+        }
+        finalSeq = rawFinalSeq;
+      }
       const eventsAvailable = status.stream?.eventsAvailable !== false;
 
       if (finalSeq !== undefined && eventsAvailable && lastSeq < finalSeq) {
         for (let page = 0; page < MAX_RECOVERY_EVENT_PAGES && lastSeq < finalSeq; page++) {
           const seqBefore = lastSeq;
-          for await (const item of fetchAndYieldEvents()) {
-            yield item;
-            if (item.terminal) return;
+          try {
+            for await (const item of fetchAndYieldEvents()) {
+              yield item;
+              if (item.terminal) return;
+            }
+          } catch (error) {
+            signal?.throwIfAborted();
+            if (lastSeq >= finalSeq - 1) {
+              break;
+            }
+            throw error;
           }
           if (lastSeq <= seqBefore) {
             break;
@@ -1262,6 +1296,21 @@ export class KitchenClient {
 
         for await (const rawEvent of source) {
           signal?.throwIfAborted();
+          if (typeof rawEvent.seq === "number") {
+            if (!Number.isInteger(rawEvent.seq) || rawEvent.seq < 1) {
+              throw new Error(
+                `Malformed stream event${runId ? ` for run ${runId}` : ""}: invalid seq ${rawEvent.seq}`,
+              );
+            }
+            if (rawEvent.seq <= lastSeq) {
+              continue;
+            }
+            if (lastSeq > 0 && rawEvent.seq > lastSeq + 1) {
+              throw new Error(
+                `Missing stream events${runId ? ` for run ${runId}` : ""}: expected seq ${lastSeq + 1}, received seq ${rawEvent.seq}`,
+              );
+            }
+          }
           const event = await this.hydrateTerminalEvent(rawEvent, signal);
           signal?.throwIfAborted();
           remember(event);
