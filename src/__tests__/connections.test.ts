@@ -747,7 +747,7 @@ describe("streamResumable after a stream that stopped early", () => {
     );
   });
 
-  it("does not swallow onSeq errors during the optional final events look-up", async () => {
+  it("propagates onSeq and onRunId errors immediately without retrying", async () => {
     script({
       [PATHS.stream]: [finish(event(1))],
       [PATHS.events]: [
@@ -761,7 +761,7 @@ describe("streamResumable after a stream that stopped early", () => {
     const seen: number[] = [];
     await expect(
       run({
-        maxReconnects: 1,
+        maxReconnects: 3,
         onSeq: (seq) => {
           seen.push(seq);
           if (seq === 5) throw new Error("onSeq failed");
@@ -769,6 +769,21 @@ describe("streamResumable after a stream that stopped early", () => {
       }),
     ).rejects.toThrow("onSeq failed");
     expect(seen).toEqual([1, 2, 3, 4, 5]);
+    expect(requests).toEqual([STREAM, events(1), STATUS, events(4)]);
+
+    requests.length = 0;
+    script({
+      [PATHS.stream]: [finish(event(1))],
+    });
+    await expect(
+      run({
+        maxReconnects: 3,
+        onRunId: () => {
+          throw new Error("onRunId failed");
+        },
+      }),
+    ).rejects.toThrow("onRunId failed");
+    expect(requests).toEqual([STREAM]);
   });
 
   it("aborts immediately when bearer token acquisition hangs during recovery GET look-ups", async () => {
@@ -905,6 +920,79 @@ describe("streamResumable after a stream that stopped early", () => {
       message: "Aborted request",
     });
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves sanitized AbortError from bearer token provider without retrying", async () => {
+    let calls = 0;
+    const authClient = bearer(() => {
+      calls += 1;
+      return Promise.reject(new DOMException("secret-token should not leak", "AbortError"));
+    });
+    await expect(
+      drain(authClient.streamResumable({ ...params, runId: "run-1", maxReconnects: 3, reconnectDelayMs: 0 })),
+    ).rejects.toMatchObject({
+      name: "AbortError",
+      message: expect.not.stringContaining("secret-token"),
+    });
+    expect(calls).toBe(1);
+    expect(requests).toEqual([]);
+  });
+
+  it("validates and persists stream.finalSeq even when status is still running", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2)] })],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "running", stream: { finalSeq: 5 } } }),
+      ],
+      [PATHS.resume]: [finish(event(3, "end"))],
+    });
+    await expect(run({ maxReconnects: 1 })).rejects.toThrow(
+      "Inconsistent terminal event for run run-1: received end at seq 3, expected final seq 5",
+    );
+
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2)] }), none, none],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+        running,
+      ],
+    });
+    await expect(run({ maxReconnects: 2 })).rejects.toThrow(
+      "Inconsistent stream.finalSeq for run run-1: final seq 5 disappeared on retry",
+    );
+  });
+
+  it("rejects REST replay and resumed SSE events attributed to a different runId", async () => {
+    const foreign = (seq: number, type = "progress") =>
+      ({ runId: "other-run", seq, type, time: seq, data: {}, statusCode: 200 }) as StreamEvent;
+
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [foreign(2, "end")] })],
+    });
+    const seenRest: number[] = [];
+    const itemsRest: StreamEvent[] = [];
+    await expect(
+      run({ maxReconnects: 1, onSeq: (seq) => seenRest.push(seq) }, itemsRest),
+    ).rejects.toThrow("Mismatched stream event runId for run run-1: received event for run other-run");
+    expect(seenRest).toEqual([1]);
+    expect(seqs(itemsRest)).toEqual([1]);
+
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2)] })],
+      [STATUS]: [running],
+      [PATHS.resume]: [finish(foreign(3, "end"))],
+    });
+    const seenSse: number[] = [];
+    const itemsSse: StreamEvent[] = [];
+    await expect(
+      run({ maxReconnects: 1, onSeq: (seq) => seenSse.push(seq) }, itemsSse),
+    ).rejects.toThrow("Mismatched stream event runId for run run-1: received event for run other-run");
+    expect(seenSse).toEqual([1, 2]);
+    expect(seqs(itemsSse)).toEqual([1, 2]);
   });
 
   it("gives up at once without a run id", async () => {

@@ -47,6 +47,11 @@ class MalformedCredentialError extends KitchenAuthorizationError {}
 /** Not worth a retry: events that are no longer available cannot be fetched again. */
 class UnrecoverableStreamGapError extends Error {}
 
+/** Carries a caller callback exception out of the reconnect loop without retrying it. */
+class CallerCallbackError {
+  constructor(readonly cause: unknown) {}
+}
+
 /**
  * Trims a credential, or refuses one that cannot be sent. The error from fetch
  * quotes the whole value, so check it first.
@@ -360,8 +365,16 @@ export class KitchenClient {
       token = await untilAborted(signal, () =>
         authorization.getToken(signal ? { forceRefresh, signal } : { forceRefresh }),
       );
-    } catch {
+    } catch (error) {
       signal?.throwIfAborted();
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "name" in error &&
+        (error as { name?: unknown }).name === "AbortError"
+      ) {
+        throw new DOMException("The operation was aborted", "AbortError");
+      }
       throw new KitchenAuthorizationError();
     }
 
@@ -1165,13 +1178,25 @@ export class KitchenClient {
 
     const remember = (event: StreamEvent) => {
       if (event.runId && event.runId !== runId) {
-        onRunId?.(event.runId);
+        if (onRunId) {
+          try {
+            onRunId(event.runId);
+          } catch (error) {
+            throw new CallerCallbackError(error);
+          }
+        }
         signal?.throwIfAborted();
         runId = event.runId;
       }
 
       if (typeof event.seq === "number" && event.seq > lastSeq) {
-        onSeq?.(event.seq, event);
+        if (onSeq) {
+          try {
+            onSeq(event.seq, event);
+          } catch (error) {
+            throw new CallerCallbackError(error);
+          }
+        }
         signal?.throwIfAborted();
         lastSeq = event.seq;
       }
@@ -1253,6 +1278,15 @@ export class KitchenClient {
         for (const rawEvent of eventSnapshot.events) {
           signal?.throwIfAborted();
           if (
+            rawEvent.runId !== undefined &&
+            rawEvent.runId !== null &&
+            rawEvent.runId !== activeRunId
+          ) {
+            throw new Error(
+              `Mismatched stream event runId for run ${activeRunId}: received event for run ${String(rawEvent.runId)}`,
+            );
+          }
+          if (
             typeof rawEvent.seq !== "number" ||
             !Number.isSafeInteger(rawEvent.seq) ||
             rawEvent.seq < 1
@@ -1296,10 +1330,6 @@ export class KitchenClient {
 
       const status = await self.getPipelineRun(activeRunId, { signal });
       signal?.throwIfAborted();
-      if (self.isPipelineRunActive(status.status)) {
-        return;
-      }
-
       const finalSeq = recordFinalSeq(status.stream?.finalSeq, activeRunId);
 
       if (finalSeq !== undefined) {
@@ -1313,6 +1343,10 @@ export class KitchenClient {
             `Inconsistent stream.finalSeq for run ${activeRunId}: received non-terminal event at final seq ${finalSeq}`,
           );
         }
+      }
+
+      if (self.isPipelineRunActive(status.status)) {
+        return;
       }
 
       const eventsAvailable = status.stream?.eventsAvailable !== false;
@@ -1404,6 +1438,16 @@ export class KitchenClient {
 
         for await (const rawEvent of source) {
           signal?.throwIfAborted();
+          if (
+            runId &&
+            rawEvent.runId !== undefined &&
+            rawEvent.runId !== null &&
+            rawEvent.runId !== runId
+          ) {
+            throw new Error(
+              `Mismatched stream event runId for run ${runId}: received event for run ${String(rawEvent.runId)}`,
+            );
+          }
           const seq = rawEvent.seq;
           if (seq === undefined) {
             if (isResumedSource && rawEvent.type !== "start") {
@@ -1450,6 +1494,9 @@ export class KitchenClient {
       }
 
       signal?.throwIfAborted();
+      if (failure instanceof CallerCallbackError) {
+        throw failure.cause;
+      }
       if (
         isAbortError(failure) ||
         !runId ||
