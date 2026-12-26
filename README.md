@@ -145,6 +145,8 @@ for await (const event of client.stream({
 }
 ```
 
+Leaving the loop early (`break`, `return` or a thrown error) closes the connection.
+
 ## Environment Configuration
 
 ### Production
