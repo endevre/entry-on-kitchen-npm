@@ -788,6 +788,125 @@ describe("streamResumable after a stream that stopped early", () => {
     expect(requests).toEqual([]);
   });
 
+  it("preserves this binding for method-style bearer providers", async () => {
+    class TokenProvider {
+      readonly kind = "bearer" as const;
+      private readonly prefix = "Bearer ";
+      private readonly secret = "bound-token";
+      async getToken() {
+        return `${this.prefix}${this.secret}`;
+      }
+    }
+    const authClient = new KitchenClient({
+      authorization: new TokenProvider(),
+      entryPoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    });
+    reply = () => running;
+    await expect(authClient.getPipelineRun("run-1")).resolves.toEqual({
+      runId: "run-1",
+      status: "running",
+    });
+  });
+
+  it("persists known finalSeq across retries and rejects conflicting or disappearing finalSeq", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2)] }), none, none],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 3 } } }),
+      ],
+    });
+    await expect(run({ maxReconnects: 2 })).rejects.toThrow(
+      "Inconsistent stream.finalSeq for run run-1: expected final seq 5, received 3",
+    );
+
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [json({ events: [event(2)] }), none, none],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+        json({ pipelineRun: { runId: "run-1", status: "finished" } }),
+      ],
+    });
+    await expect(run({ maxReconnects: 2 })).rejects.toThrow(
+      "Inconsistent stream.finalSeq for run run-1: final seq 5 disappeared on retry",
+    );
+
+    script({
+      [PATHS.stream]: [finish(event(1))],
+      [PATHS.events]: [
+        json({ events: [event(2)] }),
+        none,
+        json({ events: [event(3, "end")] }),
+      ],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 5 } } }),
+      ],
+    });
+    await expect(run({ maxReconnects: 2 })).rejects.toThrow(
+      "Inconsistent terminal event for run run-1: received end at seq 3, expected final seq 5",
+    );
+  });
+
+  it("rejects invalid afterSeq, sequence overflow, and zero finalSeq", async () => {
+    await expect(run({ runId: "run-1", afterSeq: -1 })).rejects.toThrow(
+      "Invalid afterSeq: expected a non-negative safe integer",
+    );
+    await expect(run({ runId: "run-1", afterSeq: Number.MAX_SAFE_INTEGER + 1 })).rejects.toThrow(
+      "Invalid afterSeq: expected a non-negative safe integer",
+    );
+
+    script({
+      [PATHS.resume]: [finish()],
+      [PATHS.events]: [none],
+      [STATUS]: [json({ pipelineRun: { runId: "run-1", status: "finished" } })],
+    });
+    await expect(
+      run({ runId: "run-1", afterSeq: Number.MAX_SAFE_INTEGER, maxReconnects: 1 }),
+    ).rejects.toThrow("Stream sequence overflow for run run-1");
+
+    script({
+      [PATHS.resume]: [finish()],
+      [PATHS.events]: [none],
+      [STATUS]: [
+        json({ pipelineRun: { runId: "run-1", status: "finished", stream: { finalSeq: 0 } } }),
+      ],
+    });
+    await expect(run({ runId: "run-1", afterSeq: 0, maxReconnects: 1 })).rejects.toThrow(
+      "The server answered with an invalid stream.finalSeq for run run-1",
+    );
+  });
+
+  it("stops immediately when aborted inside onSeq and does not retry AbortError in reconnect loop", async () => {
+    script({
+      [PATHS.stream]: [finish(event(1), event(2, "end"))],
+    });
+    const controller = new AbortController();
+    const items: StreamEvent[] = [];
+    await expect(
+      run(
+        {
+          signal: controller.signal,
+          onSeq: (seq) => {
+            if (seq === 2) controller.abort(new DOMException("Aborted in onSeq", "AbortError"));
+          },
+        },
+        items,
+      ),
+    ).rejects.toMatchObject({ name: "AbortError", message: "Aborted in onSeq" });
+    expect(seqs(items)).toEqual([1]);
+
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValueOnce(new DOMException("Aborted request", "AbortError"));
+    await expect(run({ runId: "run-1", maxReconnects: 3 })).rejects.toMatchObject({
+      name: "AbortError",
+      message: "Aborted request",
+    });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("gives up at once without a run id", async () => {
     script({ [PATHS.stream]: [finish({ type: "start", time: 0, data: {} })] });
     await expect(run()).rejects.toThrow("before a runId was emitted");
