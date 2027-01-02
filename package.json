@@ -48,11 +48,10 @@
   ],
   "author": "Endevre Technologies",
   "devDependencies": {
-    "@types/node": "^20.11.0",
-    "jsdom": "^24.0.0",
-    "tsup": "^8.0.1",
-    "typescript": "^5.3.3",
-    "vitest": "^1.2.1"
+    "@types/node": "20.19.43",
+    "tsup": "8.5.1",
+    "typescript": "5.9.3",
+    "vitest": "1.6.1"
   },
   "engines": {
     "node": ">=18.0.0"
